@@ -1,0 +1,367 @@
+// ============================================================================
+// rt lighting test — header (spliced into the main march AND every pass,
+// BEFORE the core's symbols exist: only defines, uniforms and pure math here).
+//
+// This pack is the "whole thing" test: it replaces the core surface shade with
+// RAY-TRACED lighting — a real sun shadow ray, traced block lights from the
+// host's per-frame emitter list, plus one-bounce GI gathered by tracing the
+// actual world — and then composites the volumetric pass (sun shafts + traced
+// light glow) on top. The core ships DATA/API only: every effect and every
+// number below belongs to this pack.
+//
+// A) SURFACE RAY-TRACED LIGHTING  (lives in main.comp -> voxelr_main override)
+//   VM_SURF_ON      1 = re-light voxel surfaces, 0 = keep the vanilla shade.
+//   VM_AMBIENT      gain on the sky+ambient field (and the vanilla block term
+//                   when VM_REPLACE_BLOCKLIGHT = 0).
+//   VM_SUN          gain on the directional sun term (ndl * shadowed).
+//   VM_EXPOSURE     final scalar exposure on the re-lit surface.
+//   VM_RAY_EPS      surface offset along the normal before tracing (anti self-hit).
+//   VM_SHADOW_RAYS  sun rays. 1 = ONE deterministic ray (crisp, ZERO noise).
+//                   >1 adds a jittered cone -> soft penumbra but spatial noise.
+//   VM_SHADOW_ANGLE cone half-angle in radians (only used when RAYS > 1).
+//   VM_SHADOW_DIST  sun shadow ray reach (world units).
+//
+// A2) TRACED BLOCK LIGHT (host data: nearest emitters, buffer texture unit 19)
+//   VM_REPLACE_BLOCKLIGHT 1 = traced lights REPLACE the vanilla block term.
+//   VM_LIGHT_MAX      nearest emitters sampled per surface (cost lever).
+//   VM_LIGHT_RADIUS   scale on the core falloff radius (core = level+1).
+//   VM_LIGHT_JITTER   area-sample each emitter -> soft, accumulated shadows.
+//   VM_GI_BLOCK       1 = fold traced block light into the accumulated buffer.
+//   VM_LIGHT_SHADOW   1 = one cutout-aware shadow ray per traced light.
+//   VM_LIGHT_SELFBIAS stop-short distance (<1 block) so a lamp does not shadow
+//                     itself yet a cover block next to it still occludes.
+//   VM_GI_GLOW_SHADOW 1 = occlude the GI bounce's block light (no leak).
+//   VM_VOL_GLOW_SHADOW/VM_VOL_GLOW_MAX occlude the volumetric block glow.
+//   VM_BLOCK_LIGHT    gain on traced block light.
+//   VM_BLOCK_EMISSION gain on an emitter block's own glow.
+//
+// A3) TRANSMISSIVE BLOCKS (glass / tinted glass / ice / stained glass)
+//   VM_TRANSMIT_ON    1 = shadow/GI/volume rays walk THROUGH transmissive blocks,
+//                     tinted by the block's color and faded by its transparency.
+//                     Light behind tinted glass arrives tinted and casts a
+//                     colored shadow / colored volumetric shaft.
+//   VM_TRANSMIT_MAX   max panes crossed per ray (cost lever).
+//   VM_TRANSMIT_TINT  how strongly a pane tints the path by ITS OWN colour (hue).
+//                     0 = clear (only fades by transparency), 1 = full colour.
+//                     Clear glass has a near-white albedo, so it stays clear even
+//                     at 1; stained glass (whose albedo IS the stain colour) tints
+//                     strongly. This is the knob for "light through coloured glass
+//                     is not getting the colour".
+//
+// B) ONE-BOUND GI  (gi.comp pre pass -> temporally accumulated -> main.comp)
+//   VM_GI_ON        1 = gather one bounce of indirect light.
+//   VM_GI           gain on the gathered bounce.
+//   VM_GI_RAYS      cosine-hemisphere rays per reduced-res texel (accumulated).
+//   VM_GI_DIST      how far each GI ray reaches (world units).
+//   VM_GI_BOUNCES   2 = add a SECOND real bounce (floor->wall->floor), which is
+//                   what fills a room from one sun shaft. Costs ~2x the GI rays.
+//   VM_GI_RAYS2/VM_GI_BOUNCE_GAIN  2nd-bounce ray count and energy weight.
+//   VM_GI_SKY_ON    1 = count the sky when a GI ray escapes (costly, pretty).
+//   VM_GI_SKY       gain on escaped GI rays' sky color.
+//   VM_GI_TEMPORAL  1 = blend this frame's GI with the reprojected last frame.
+//   VM_GI_BLEND     weight of THIS frame's GI (lower = smoother/less noisy).
+//   VM_GI_REJECT    reject history when the hit distance jumped by this fraction.
+//   VM_FIREFLY_CLAMP hard cap on ONE sample's radiance (removes bright specks).
+//   VM_GI_SUNBOUNCE 1 = the bounce point also receives direct sun, so sunlit
+//                   surfaces bleed brightness and colour (one extra shadow ray).
+//   VM_GI_SKY_MODE  1 = bounce ambient uses the occlusion-aware sky field, so a
+//                   sealed cave stays dark instead of glowing at noon.
+//   VM_GI_ESCAPE_SKY 1 = an escaped GI ray adds sky only if the escape point
+//                   actually sees sky (no leak into a large sealed interior).
+//   VM_CAVE_DARK    1 = mask the vanilla ambient floor where sky exposure is 0,
+//                   so a sealed cave is genuinely dark and time-of-day stable.
+//   VM_GI_SKY_GATE  1 = an enclosed pixel receives no indirect sky at all.
+//   VM_UNKNOWN_SKY  sky value where light data is missing (0 = dark, no leak).
+//   VM_GI_CLIP_ON/FLOOR  optional history clamp (leave OFF: it re-injects noise).
+//
+// C) VOLUMETRIC MEDIUM  (lives in vol.comp, composited by comp.comp)
+//   VM_DENSITY/VM_EXTINCTION/VM_ABSORB/VM_NEAR/VM_MAX_DIST/VM_STEPS/VM_JITTER
+//   VM_PHASE_G/VM_PHASE/VM_VOL_SUN/VM_HEIGHT_FALLOFF/VM_BASE_Y
+//   VM_VOL_MOON     moon in-scatter gain at night.
+//   VM_VOL_AMBIENT  isotropic sky haze so the air is visible off-sun.
+//   VM_VOL_AMBIENT_FIELD 1 = the haze is occlusion-aware (sealed caves stay dark).
+//   VM_VOL_ISOTROPIC  extra isotropic sun in-scatter, so the air around a shaft
+//                   is lit like block glow, not only the forward HG lobe.
+//   VM_VOL_MULTI    multiple-scattering approximation: extra scatter that grows
+//                   as the beam is extinguished, so a shaft fills the room.
+//   VM_VOL_GI       in-scatter of the accumulated GI/block buffer ('gi' pre
+//                   pass): lit walls/floor glow in the air — this is what makes
+//                   a room brighten from a single sun shaft, for SUN and BLOCK light.
+//   VM_BLOCKLIGHT_ON 1 = the medium also glows near traced light blocks (lantern).
+//   VM_BLOCKLIGHT   gain on that traced glow (scaled by medium density).
+//   VM_TEMPORAL/VM_BLEND  temporal reprojection of the reduced-res pass.
+//
+// u_SunDir / u_MoonDir / u_Time are host-provided DATA for any pack that
+// declares them (the core does not declare them).
+// ============================================================================
+
+// --- A) surface ray-traced lighting -----------------------------------------
+#define VM_SURF_ON        1
+#define VM_FULL_RT        1     // 1 = 100% ray-traced: ignore the vanilla light
+                                //     grid; sky+sun+block+GI all come from rays
+#define VM_AMBIENT        0.85
+#define VM_SUN            0.60
+#define VM_EXPOSURE       1.0
+#define VM_RAY_EPS        0.05
+#define VM_SHADOW_RAYS    1     // 1 = deterministic (noise-free hard shadow)
+#define VM_SHADOW_ANGLE   0.06
+#define VM_SHADOW_DIST    96.0
+#define VM_DEBUG          0     // 1 albedo 2 ambient 3 direct 4 gi 5 shadow-vis
+                                // 6 traced block light 7 self emission
+                                // 8 pixel sky exposure (1 = sees sky)
+
+// --- A2) RAY-TRACED BLOCK LIGHT (core data: nearest emitters, unit 19) -------
+// The host uploads the nearest emissive blocks every frame. These knobs decide
+// how this pack turns that data into light.
+//   VM_REPLACE_BLOCKLIGHT 1 = traced lights REPLACE the vanilla block term
+//                         0 = KEEP vanilla block light, add traced light on top
+//                             (the "vanilla look, but ray-traced" mode)
+#define VM_REPLACE_BLOCKLIGHT 0
+#define VM_LIGHT_MAX      6     // nearest emitters sampled per surface
+#define VM_LIGHT_SHADOW   1     // 1 = cutout-aware shadow ray to each light
+#define VM_LIGHT_RADIUS   0.5   // scale the core falloff radius (core = level+1)
+#define VM_LIGHT_JITTER   0.35  // area-sample each emitter (soft, accumulated shadows)
+#define VM_LIGHT_SELFBIAS 0.9   // shadow ray stops this far short of the light's
+                                // CENTRE so a solid lamp can't shadow itself. Do
+                                // NOT raise to 1.5: a cover block next to the
+                                // light sits inside that bubble and light leaks
+#define VM_GI_GLOW_SHADOW 1     // 1 = GI bounce's block light is occluded (no leak)
+#define VM_VOL_GLOW_SHADOW 1    // 1 = volumetric block glow is occluded (no leak)
+#define VM_VOL_GLOW_MAX   2     // emitters shadow-tested per volume step. KEEP THIS
+                                // EQUAL TO VM_LIGHT_MAX only if you can afford the
+                                // extra per-step shadow rays: raising it to 6 was
+                                // measured to cost several % of frame time in a
+                                // multi-light room (each in-range emitter fires a
+                                // shadow ray at every march step). 2 is the cheap
+                                // default; see the notes on the camera-sorted
+                                // emitter list in SHADER_PACKS.md.
+#define VM_GI_BLOCK       1     // fold traced block light into the accumulated buffer
+#define VM_BLOCK_LIGHT    0.6   // gain on traced block light
+#define VM_BLOCK_EMISSION 0.6   // gain on an emitter block's own glow
+
+// --- A3) TRANSMISSIVE BLOCKS (glass / tinted glass / ice) -------------------
+// The core march stops at glass, so a shadow or GI ray would be blocked by a
+// pane. With this on, the pack walks PAST transmissive blocks, tinting the ray
+// by the block's own color and fading it by its transparency. That is what makes
+// light behind tinted glass arrive tinted (and cast a colored shadow).
+#define VM_TRANSMIT_ON    1
+#define VM_TRANSMIT_MAX   3     // max transmissive panes crossed per ray
+#define VM_TRANSMIT_TINT  0.85  // strength of the pane's OWN hue on the transmitted
+                                // path (0 = clear, 1 = full colour)
+
+// --- B) one-bounce GI (reduced-res, temporally accumulated) -----------------
+#define VM_GI_ON          1
+#define VM_GI             0.45
+#define VM_GI_RAYS        2       // hemisphere rays per texel (temporal accumulation
+                                  // then averages 2 samples/frame -> ~half the noise)
+#define VM_GI_DIST        20.0
+#define VM_GI_SKY_ON      0
+#define VM_GI_SKY         0.9
+#define VM_GI_BOUNCES     2       // 1 = one bounce (old). 2 = add a SECOND real
+                                  //     bounce of GI (light travels floor->wall->
+                                  //     floor), which is what actually fills a room
+                                  //     from a single sun shaft. Roughly doubles the
+                                  //     GI ray cost. GLSL has no recursion, so the
+                                  //     2nd bounce is unrolled (VM_GI_RAYS2 per hit).
+#define VM_GI_RAYS2       1       // 2nd-bounce rays per first hit (cost lever)
+#define VM_GI_BOUNCE_GAIN 0.6     // energy weight of the 2nd bounce
+#define VM_GI_SKY_GATE    1       // 1 = a fully ENCLOSED pixel (sky exposure 0)
+                                  //     receives NO indirect sky ambient at all,
+                                  //     so a sealed cave cannot leak sky. Sun and
+                                  //     block indirect still arrive (room still
+                                  //     fills from a shaft). 0 = trust the field only
+#define VM_UNKNOWN_SKY    0       // sky field value where the light data has NO
+                                  //     section (outside the loaded region):
+                                  //     0 = treat as sealed (dark, cannot leak),
+                                  //     1 = treat as full sky (old behaviour)
+#define VM_GI_TEMPORAL    1
+#define VM_GI_BLEND       0.08    // weight of THIS frame. low = smooth (less noise),
+                                  // high = less ghosting. 0.05 = very smooth.
+#define VM_GI_SUNBOUNCE   1       // 1 = the bounce point also receives direct sun,
+                                  //     so sunlit surfaces color-bleed (costs one
+                                  //     extra shadow ray per GI ray)
+#define VM_GI_SKY_MODE    1       // bounce-point ambient: 1 = occlusion-aware sky
+                                  //     field (a SEALED cave stays dark and no
+                                  //     longer brightens at noon), 0 = unoccluded
+                                  //     ray sky (brighter, but caves follow the sun)
+#define VM_GI_ESCAPE_SKY  1       // 1 = a GI ray that runs its full reach adds sky
+                                  //     ONLY if the escape point actually sees sky
+                                  //     (no leak into a sealed interior), 0 = always
+                                  //     add ray sky
+#define VM_CAVE_DARK      1       // 1 = mask the vanilla ambient floor where sky
+                                  //     exposure is 0, so a sealed cave is genuinely
+                                  //     dark (emitters only) and time-of-day stable.
+                                  //     Outdoors is 15 by day AND night -> unchanged.
+#define VM_GI_REJECT      0.06    // reject history when the hit distance moved more
+                                  //     than this FRACTION (strict -> no edge ghost)
+#define VM_FIREFLY_CLAMP  6.0     // hard cap on one sample's radiance: kills the
+                                  // bright salt-and-pepper outliers before they
+                                  // ever reach the accumulation buffer
+#define VM_GI_CLIP_ON     0       // 1 = enable the neighbourhood clamp below
+#define VM_GI_CLIP        0.20    // clamp width (only read when CLIP_ON = 1)
+#define VM_GI_FLOOR       0.02    // absolute clamp floor (only when CLIP_ON = 1)
+
+// --- C) volumetric medium ---------------------------------------------------
+#define VM_DENSITY        0.022
+#define VM_EXTINCTION     1.0
+#define VM_ABSORB         1.0
+#define VM_NEAR           0.5
+#define VM_MAX_DIST       110.0
+#define VM_STEPS          28
+#define VM_JITTER         1
+#define VM_PHASE_G        0.55
+#define VM_PHASE          1.0
+#define VM_VOL_SUN        6.0
+#define VM_VOL_MOON       1.6     // moon in-scatter gain at night
+#define VM_VOL_AMBIENT    0.06    // isotropic sky haze so light is visible off-sun
+#define VM_VOL_AMBIENT_FIELD 1    // 1 = the haze uses the occlusion-aware sky field,
+                                  //     so a sealed cave's air stays dark at noon
+#define VM_VOL_ISOTROPIC  0.3     // extra ISOTROPIC sun in-scatter (dual-lobe with
+                                  //     the HG phase), so the air AROUND a shaft is
+                                  //     lit too instead of only the forward glow
+#define VM_VOL_MULTI      0.6     // MULTIPLE-scattering approximation: extra (near
+                                  //     isotropic) scatter that grows as the beam is
+                                  //     extinguished, so a shaft "fills" the room
+                                  //     instead of a hard-edged spotlight. 0 = pure
+                                  //     single scatter
+#define VM_VOL_GI         0.4     // in-scatter of the accumulated GI/block buffer
+                                  //     (the 'gi' pre pass): lit walls/floor glow in
+                                  //     the air, which is what actually makes a room
+                                  //     brighten from a single sun shaft. Covers both
+                                  //     bounced SUN and bounced BLOCK light
+#define VM_VOL_FIREFLY    40.0    // cap on accumulated in-scatter (kills specks)
+#define VM_HEIGHT_FALLOFF 0.03
+#define VM_BASE_Y         62.0
+#define VM_BLOCKLIGHT_ON  1
+#define VM_BLOCKLIGHT     3.0     // traced glow gain inside the medium
+#define VM_TEMPORAL       1
+#define VM_BLEND          0.20    // weight of THIS frame's volumetric scatter
+                                  // (higher = less ghosting, slightly more noise)
+#define VM_DEBUG_VOL      0     // composite-pass debug; see comp.comp
+#define VM_VOL_DEBUG      0     // 0 sun+block  1 sun only  2 block light only
+
+uniform vec3  u_SunDir;   // normalized direction TOWARD the sun (host-provided)
+uniform vec3  u_MoonDir;  // normalized direction TOWARD the moon (host-provided)
+uniform float u_Time;     // elapsed world time, seconds   (host-provided)
+
+// --- pure math helpers (no core symbols referenced) -------------------------
+
+// Interleaved gradient noise (Jimenez 2014).
+float vm_ign(ivec2 p) {
+    return fract(52.9829189 * fract(0.06711056 * float(p.x) + 0.00583715 * float(p.y)));
+}
+
+// Per-frame golden-ratio offset so a STILL camera keeps resampling the dither.
+float vm_frameOffset() {
+    return fract(floor(u_Time * 20.0) * 0.6180339887498949);
+}
+
+float vm_hash11(float p) {
+    p = fract(p * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract(p);
+}
+
+float vm_hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+// Two decorrelated randoms in [0,1)^2 from a seed and a stream index.
+vec2 vm_rand2(vec2 seed, float i) {
+    return vec2(vm_hash12(seed + i * 13.13),
+                vm_hash12(seed.yx + i * 7.77 + 3.19));
+}
+
+// Henyey-Greenstein phase function. g>0 scatters forward (glow at the sun).
+float vm_hg(float c, float g) {
+    float g2 = g * g;
+    float d  = max(1.0 + g2 - 2.0 * g * c, 1e-4);
+    return (1.0 - g2) / (12.566370614 * pow(d, 1.5));
+}
+
+// Warm near the horizon, white high in the sky, gone once the sun sets.
+vec3 vm_sunTint() {
+    float h = clamp(u_SunDir.y, -1.0, 1.0);
+    float day = smoothstep(-0.04, 0.16, h);
+    vec3 warm  = vec3(1.00, 0.55, 0.30);
+    vec3 white = vec3(1.00, 0.97, 0.92);
+    vec3 col = mix(warm, white, smoothstep(0.0, 0.35, h));
+    return col * day;
+}
+
+// Volume-only sun radiance (same tint, boosted for in-scattering).
+vec3 vm_sunRadiance() { return vm_sunTint() * VM_VOL_SUN; }
+
+// Cool moonlight, gone once the moon is below the horizon.
+vec3 vm_moonTint() {
+    float h = clamp(u_MoonDir.y, -1.0, 1.0);
+    float night = smoothstep(-0.04, 0.16, h);
+    return vec3(0.42, 0.58, 1.00) * night;
+}
+vec3 vm_moonRadiance() { return vm_moonTint() * VM_VOL_MOON; }
+
+// Cosine-weighted hemisphere sample around normal n.
+vec3 vm_cosDir(vec3 n, vec2 u) {
+    float r   = sqrt(clamp(u.x, 0.0, 1.0));
+    float phi = 6.283185307 * u.y;
+    vec3 t = (abs(n.x) > 0.9) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 b1 = normalize(cross(t, n));
+    vec3 b2 = cross(n, b1);
+    return normalize(b1 * (r * cos(phi)) + b2 * (r * sin(phi))
+                     + n * sqrt(max(1.0 - u.x, 0.0)));
+}
+
+// Sample inside a cone of half-angle `spread` around unit direction d.
+vec3 vm_coneDir(vec3 d, float spread, vec2 u) {
+    float r   = spread * sqrt(clamp(u.x, 0.0, 1.0));
+    float phi = 6.283185307 * u.y;
+    vec3 t = (abs(d.y) > 0.99) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+    vec3 b1 = normalize(cross(t, d));
+    vec3 b2 = cross(d, b1);
+    return normalize(d + (b1 * cos(phi) + b2 * sin(phi)) * r);
+}
+
+// Procedural medium: uniform dust thinning with altitude (mist pools low).
+float vm_density(vec3 x) {
+    float hf = exp(-max(x.y - VM_BASE_Y, 0.0) * VM_HEIGHT_FALLOFF);
+    return VM_DENSITY * hf;
+}
+
+// Manual bilinear (host pass textures are GL_NEAREST).
+vec4 vm_sampleBilinear(sampler2D tex, vec2 uv) {
+    ivec2 sz = textureSize(tex, 0);
+    vec2  c  = uv * vec2(sz) - 0.5;
+    ivec2 i0 = ivec2(floor(c));
+    vec2  f  = c - vec2(i0);
+    ivec2 mx = sz - 1;
+    vec4 t00 = texelFetch(tex, clamp(i0,               ivec2(0), mx), 0);
+    vec4 t10 = texelFetch(tex, clamp(i0 + ivec2(1, 0), ivec2(0), mx), 0);
+    vec4 t01 = texelFetch(tex, clamp(i0 + ivec2(0, 1), ivec2(0), mx), 0);
+    vec4 t11 = texelFetch(tex, clamp(i0 + ivec2(1, 1), ivec2(0), mx), 0);
+    return mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
+}
+
+// Depth-aware (bilateral) 5-tap upsample of a reduced-res buffer. `dc` is the
+// full-res surface clip depth at the centre; taps whose depth differs a lot are
+// down-weighted, so volumetric light never bleeds across a foreground edge.
+vec4 vm_bilateral5(sampler2D src, sampler2D depthTex, vec2 uv, float dc) {
+    vec2 h = 1.0 / vec2(textureSize(src, 0));
+    vec4  acc = vec4(0.0);
+    float wsum = 0.0;
+    for (int i = 0; i < 5; i++) {
+        vec2 o = vec2(0.0);
+        if      (i == 1) o = vec2( 1.0,  0.0);
+        else if (i == 2) o = vec2(-1.0,  0.0);
+        else if (i == 3) o = vec2( 0.0,  1.0);
+        else if (i == 4) o = vec2( 0.0, -1.0);
+        vec2 tuv = uv + o * h * 0.7;
+        float dt = texture(depthTex, tuv).r;
+        float w  = 1.0 / (1.0 + abs(dt - dc) * 50.0);
+        acc  += vm_sampleBilinear(src, tuv) * w;
+        wsum += w;
+    }
+    return acc / max(wsum, 1e-4);
+}

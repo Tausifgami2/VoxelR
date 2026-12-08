@@ -1,0 +1,105 @@
+// ============================================================================
+// rt lighting test — 'main.comp'  (hooks target)
+//
+// Overrides voxelr_main. Per solid opaque voxel surface:
+//
+//   * SUN — ONE deterministic cutout-aware shadow ray toward u_SunDir, so there
+//     is NO per-pixel randomness (crisp, zero-noise direct shadows).
+//   * AMBIENT — the vanilla sky/ambient field. With VM_REPLACE_BLOCKLIGHT 0 the
+//     vanilla block-light term is kept too, so coverage matches vanilla (no dark
+//     holes, caves go dark where vanilla says dark).
+//   * INDIRECT + BLOCK — read from the reduced-res 'gi' PRE pass
+//     (u_PassColor_gi). That pass traces one GI bounce AND soft, area-sampled
+//     block lights, then temporally accumulates both. Sampling the result is
+//     what makes the light smooth and noise-free: the main pass shoots no random
+//     rays of its own.
+//   * EMISSION — the hit block's own glow (lamps stay bright).
+//
+//   col = albedo * (ambient + emission + sunTint*ndl*shadow*VM_SUN
+//                   + indirectAndBlock) * VM_EXPOSURE
+// ============================================================================
+
+uniform sampler2D u_PassColor_gi;   // reduced-res accumulated GI+block (pre pass)
+
+vec4 voxelr_main(vec3 ro, vec3 rd,
+                 out float outClipDepth, out float outMaskHit, out float outMaskSurf) {
+    RayHit hit;
+    voxelr_trace(ro, rd, u_FogFar, hit);
+
+    float alpha = (hit.hit || hit.waterAlpha >= 0.0) ? 1.0 : 0.0;
+    outClipDepth = hit.clipDepth;
+    outMaskHit = hit.maskHit;
+    outMaskSurf = hit.maskSurf;
+
+    vec3 col = hit.color;
+
+#if VM_SURF_ON
+    if (hit.hit && hit.kind == 0u && hit.waterAlpha < 0.0) {
+        vec3 albedo = max(hit.baseColor, vec3(0.0));
+        vec3 n = normalize(hit.normal);
+        vec3 p = hit.pos + n * VM_RAY_EPS;
+        ivec3 faceCell = ivec3(floor(hit.pos)) + ivec3(round(n));
+
+        vec2 seed = vec2(gl_GlobalInvocationID.xy) * 0.1731 + vm_frameOffset();
+
+        // SUN — always a real cutout-aware shadow ray at FULL resolution. With
+        // VM_SHADOW_RAYS 1 it is deterministic, so this is crisp AND noise-free.
+        // (Previously the sun lived in the half-res accumulated buffer, which is
+        // exactly why shadow edges looked blocky.)
+        vec3  sunDir  = normalize(u_SunDir);
+        vec3  sunTint = vm_sunTint();
+        float ndl     = max(dot(n, sunDir), 0.0);
+        vec3  vis     = (ndl > 0.0) ? vm_sunVisibility(p, sunDir, seed) : vec3(0.0);
+        vec3  direct  = sunTint * vis * (ndl * VM_SUN);
+
+        // AMBIENT — vanilla sky/ambient field. In full-RT mode there is no
+        // vanilla term at all: sky arrives through the GI rays instead.
+        vec3  ambient = vec3(0.0);
+#if !VM_FULL_RT
+    #if VM_REPLACE_BLOCKLIGHT
+        // Sky/ambient only: vanilla block term removed, traced lights supply it.
+        ambient = vm_skyOnlyLight(faceCell) * VM_AMBIENT;
+    #else
+        ambient = hit.light * VM_AMBIENT;
+    #endif
+#endif
+
+    #if !VM_GI_BLOCK && !VM_FULL_RT
+        // Not folded into the accumulated buffer -> trace here (full res, one
+        // hard ray per light; costs more and looks harder).
+        vec3 blockLight = vm_tracedBlockLight(p, n) * VM_BLOCK_LIGHT;
+    #else
+        vec3 blockLight = vec3(0.0);
+    #endif
+        vec3 emission = vm_emissionColor(hit.blockId) * VM_BLOCK_EMISSION;
+
+        // Accumulated indirect + soft traced block light (already gained).
+        vec2 screenUV = (vec2(gl_GlobalInvocationID.xy) + 0.5) / vec2(imageSize(u_ColorOutput));
+        vec3 indirect = max(vm_sampleBilinear(u_PassColor_gi, screenUV).rgb, vec3(0.0));
+
+    #if VM_DEBUG == 1
+        col = albedo;
+    #elif VM_DEBUG == 2
+        col = albedo * ambient;
+    #elif VM_DEBUG == 3
+        col = albedo * direct;
+    #elif VM_DEBUG == 4
+        col = indirect;
+    #elif VM_DEBUG == 5
+        col = vis;
+    #elif VM_DEBUG == 6
+        col = albedo * (indirect + blockLight);   // traced block + indirect
+    #elif VM_DEBUG == 7
+        col = albedo * emission;
+    #elif VM_DEBUG == 8
+        col = vec3(vm_skyLevel(faceCell));   // pixel's own sky exposure (1=sees sky)
+    #else
+        col = albedo * (ambient + emission + direct + indirect + blockLight) * VM_EXPOSURE;
+    #endif
+
+        if (u_HideFog == 0u) col = applyVanillaFog(col, hit.pos);
+    }
+#endif
+
+    return vec4(sanitize(col), alpha);
+}

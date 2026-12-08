@@ -1,0 +1,69 @@
+plugins {
+    id "net.fabricmc.fabric-loom" version "${loom_version}"
+    id "maven-publish"
+}
+
+version = project.mod_version
+group   = project.maven_group
+
+base {
+    archivesName = project.archives_base_name
+}
+
+repositories {
+    maven { url = "https://maven.fabricmc.net/" }
+    mavenCentral()
+}
+
+loom {
+    accessWidenerPath = project.file("src/main/resources/voxelr.accesswidener")
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+
+    // Vulkan RT sub-device (P0+): version must match the game's LWJGL core
+    // (3.4.1 in MC 26.1.2) so the shared native resolver doesn't clash.
+    // lwjgl-vulkan binds the OS-installed vulkan-1.dll — no natives jar.
+    implementation "org.lwjgl:lwjgl-vulkan:3.4.1"
+    include "org.lwjgl:lwjgl-vulkan:3.4.1"
+    // glslang at runtime: compile GLSL -> SPIR-V for the RT shaders.
+    implementation "org.lwjgl:lwjgl-shaderc:3.4.1"
+    include "org.lwjgl:lwjgl-shaderc:3.4.1"
+    implementation "org.lwjgl:lwjgl-shaderc:3.4.1:natives-windows"
+    include "org.lwjgl:lwjgl-shaderc:3.4.1:natives-windows"
+
+    // JNA: call NVIDIA's prebuilt nvperf_grfx_host.dll from pure Java (no C compiler).
+    // NVPerf is a proprietary C API with no Maven binding, so we load its DLL via JNA.
+    implementation "net.java.dev.jna:jna:5.14.0"
+    include "net.java.dev.jna:jna:5.14.0"
+    implementation "net.java.dev.jna:jna-platform:5.14.0"
+    include "net.java.dev.jna:jna-platform:5.14.0"
+
+    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+}
+
+processResources {
+    inputs.property "version", project.version
+    filesMatching("fabric.mod.json") {
+        expand "version": project.version
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    it.options.release = 25
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
+    withSourcesJar()
+}
+
+jar {
+    from("LICENSE") {
+        rename { "${it}_${project.base.archivesName.get()}" }
+    }
+}
+

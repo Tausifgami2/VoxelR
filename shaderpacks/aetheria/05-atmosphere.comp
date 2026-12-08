@@ -1,0 +1,196 @@
+// ============================================================================
+// Aetheria 05-atmosphere — Height fog, god rays (physical light beams),
+// and canopy occlusion for near-field shafts through tree gaps.
+//
+// God rays are NOT just a screen effect — they are volumetric samples that
+// test for actual occlusion (canopy leaves, cloud banks) along the view ray
+// toward the sun, producing real light-beam patterns that land on the ground
+// and pass through gaps in foliage.
+// ============================================================================
+
+// --- Henyey-Greenstein Phase Function for Mie In-Scattering -----------------
+float henyeyGreenstein(float cosTheta, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / (4.0 * 3.14159265 * pow(1.0 + g2 - 2.0 * g * cosTheta, 1.5));
+}
+
+// --- Base fog color without directional scattering ---------------------------
+vec3 fogColorFor(float dayMix, float rainFactor) {
+    vec3 dayCol = mix(FOG_DAY_WARM, FOG_DAY_COOL, 0.45);
+    vec3 base   = mix(FOG_NIGHT, dayCol, dayMix);
+    vec3 storm  = vec3(0.34, 0.36, 0.39) * mix(0.15, 1.0, dayMix);
+    return mix(base, storm, rainFactor * 0.72);
+}
+
+// --- Directional Fog Color with Physical Solar In-Scattering -----------------
+// In real atmospheres, fog glowing toward the sun produces the luminous golden haze
+// Looking away shifts the fog to cool ambient sky blue.
+vec3 fogColorScattered(float dayMix, float rainFactor, vec3 rd, vec3 sun) {
+    vec3 baseCol = fogColorFor(dayMix, rainFactor);
+
+    if (dayMix <= 0.001) return baseCol;
+
+    // Mie forward-scattering phase
+    float cosTheta = dot(rd, sun);
+    float hg = henyeyGreenstein(clamp(cosTheta, -1.0, 1.0), FOG_MIE_G);
+
+    // Sun color: golden-amber at horizon -> white-gold at noon
+    float lowSun = 1.0 - smoothstep(0.04, 0.48, sun.y);
+    vec3 sunLightCol = mix(vec3(1.0, 0.94, 0.82), vec3(1.0, 0.52, 0.20), lowSun);
+
+    // Forward scattering illuminates the fog column
+    float inScattering = clamp(hg * 0.42, 0.0, 3.5) * dayMix * (1.0 - rainFactor * 0.65);
+    return mix(baseCol, sunLightCol * (1.0 + inScattering * 0.8), inScattering * 0.45);
+}
+
+// --- Valley Ground Mist (early morning / low elevation river basins) ---------
+float valleyGroundMist(vec3 pos, float dist) {
+    if (pos.y > MIST_HEIGHT_MAX) return 0.0;
+
+    // Height envelope: thickest near water level (Y 62), thins out by Y 74
+    float heightFrac = clamp((MIST_HEIGHT_MAX - pos.y) / (MIST_HEIGHT_MAX - 60.0), 0.0, 1.0);
+    float verticalShape = pow(heightFrac, 1.8);
+
+    // Rolling animated mist drift
+    vec3 mistCoord = pos * 0.048 + vec3(u_Time * 0.16, 0.0, u_Time * 0.09);
+    float mistNoise = fbm2(mistCoord) * 0.70 + 0.30;
+
+    // Distance accumulation
+    float distTerm = 1.0 - exp2(-dist * MIST_DENSITY);
+
+    // Strongest during low sun angles (morning/evening inversion)
+    vec3 sun = normalize(u_SunDir);
+    float lowSunInversion = 0.55 + 0.45 * (1.0 - smoothstep(0.02, 0.35, sun.y));
+
+    return clamp(distTerm * verticalShape * mistNoise * lowSunInversion, 0.0, 0.85);
+}
+
+// --- Fog amount at a position (height-exponential + wisps + valley mist) -----
+float fogAmountAt(vec3 pos, float dist) {
+    // Height-based exponential falloff: thick in valleys, thin on peaks
+    float heightTerm = exp2(-max(pos.y - 62.0, 0.0) * FOG_HEIGHT_FALLOFF);
+
+    // Distance-based: thicker further away (aerial perspective)
+    float distTerm = 1.0 - exp2(-dist * FOG_DENSITY_BASE);
+
+    // Animated wisps: curl-like drifting fog tendrils
+    vec3 wp = pos * FOG_WISP_SCALE
+            + vec3(u_Time * FOG_WISP_SPEED, 0.0, u_Time * FOG_WISP_SPEED * 0.55);
+    float wisp = fbm2(wp) * 0.65 + 0.35;
+
+    // Valley ground mist
+    float groundMist = valleyGroundMist(pos, dist);
+
+    // Rain thickens fog significantly
+    float rainThicken = 1.0 + u_RainFactor * 1.1;
+
+    float baseFog = distTerm * heightTerm * wisp * rainThicken;
+    return clamp(max(baseFog, groundMist), 0.0, 1.0);
+}
+
+
+// --- Canopy occlusion: does this point sit under tree cover? -----------------
+// Uses noise to simulate a procedural forest canopy layer.
+// Leaf gaps are modeled as holes in the canopy noise field — god rays
+// pour through these gaps and land as bright patches on the ground.
+float canopyOcclusion(vec3 p) {
+    // Only applies in the canopy height band (Y 62..102)
+    if (p.y < 62.0 || p.y > 102.0) return 0.0;
+
+    // Forest density: large-scale noise determines where "trees" are
+    float forest = smoothstep(0.36, 0.62, fbm2(vec3(p.xz, 0.0) * 0.007 + 31.7));
+
+    // Leaf gap pattern: small-scale noise creates holes in the canopy
+    // Through these gaps, light beams pass and hit the ground
+    float leafPattern = fbm4(vec3(p.xz, 7.0) * 0.048 + vec3(13.3, 0.0, 27.1));
+    float leafGap = 0.50 + 0.50 * leafPattern;
+
+    // Wind animation: canopy sways gently, moving the light shafts
+    float windSway = sin(u_Time * 0.35 + p.x * 0.04 + p.z * 0.06) * 0.08;
+    leafGap += windSway;
+
+    // Vertical band mask: only within the canopy height range
+    float band = smoothstep(62.0, 74.0, p.y) * (1.0 - smoothstep(88.0, 102.0, p.y));
+
+    return forest * band * leafGap;
+}
+
+// --- Volumetric god rays ------------------------------------------------
+// World-anchored light shafts. Beams take shape where geometry lets sunlight
+// through: each near-field sample shades itself by the procedural canopy-gap
+// field (a cheap stand-in for real leaf occlusion — the real sun-visibility
+// rework is coming after research) and the wisp scattering medium. Far field =
+// cloud-bank rays, marched only inside the (cheap 2D) cloud slab. No camera-
+// anchored radial patterns — beams are tied to world positions, not the view.
+vec3 godrayFactor(vec3 ro, vec3 rd, float maxDist, vec3 sun, float dayMix) {
+    float sd = dot(rd, sun);
+    if (sd < GODRAY_SUN_GATE) return vec3(0.0);
+    if (dayMix <= 0.001 || u_Weather == 2) return vec3(0.0);
+
+    float mie = pow(max(sd, 0.0), 3.5);
+    if (mie <= 0.002) return vec3(0.0);
+
+    float lowSun = 1.0 - smoothstep(0.04, 0.48, sun.y);
+    vec3 beam = mix(vec3(1.0, 0.95, 0.84), vec3(1.0, 0.55, 0.24), lowSun);
+
+    float ji = hash12(vec2(gl_GlobalInvocationID.xy) + 17.0);
+    float rainDim = 1.0 - u_RainFactor * 0.82;
+
+    // --- Near field: canopy / terrain shafts (0 .. 80) ---
+    float nearLen = min(maxDist, GODRAY_NEAR_RANGE);
+    vec3 nearCol = vec3(0.0);
+    {
+        int N = GODRAY_NEAR_STEPS;
+        float stepL = nearLen / float(N);
+        float trans = 1.0;
+        for (int i = 0; i < N; i++) {
+            float t = stepL * (float(i) + 0.5 + (ji - 0.5) * 0.8);
+            vec3 p = ro + rd * t;
+
+            // 1. Sun access through the canopy above this sample. Crisp
+            // smoothstep edges make the shafts read as distinct beams.
+            float sh = 1.0;
+            float canLen = max(108.0 - p.y, 0.0) / max(sun.y, 0.05);
+            if (p.y < 104.0 && canLen < 90.0) {
+                sh = 1.0 - smoothstep(0.30, 0.72, canopyOcclusion(p + sun * canLen));
+            }
+
+            // 2. Scattering medium (fog wisp noise) — what makes beams visible.
+            vec3 mp = p * FOG_WISP_SCALE
+                    + vec3(u_Time * FOG_WISP_SPEED, 0.0, u_Time * FOG_WISP_SPEED * 0.55);
+            float med = fbm2(mp) * 0.5 + 0.5;
+
+            float stepScatter = stepL * med * sh * 0.045;
+            nearCol += trans * stepScatter;
+            trans *= exp(-0.010 * med * stepL);
+        }
+    }
+
+    // --- Far field: cloud bank god rays (slab-intersected) ---
+    vec3 farCol = vec3(0.0);
+    {
+        float fs0, fs1;
+        if (cloudSlabHit(ro, rd, fs0, fs1)) {
+            float fm0 = max(fs0, nearLen);
+            float fm1 = min(fs1, maxDist);
+            if (fm1 > fm0) {
+                int M = GODRAY_FAR_STEPS;
+                float stepL = (fm1 - fm0) / float(M);
+                float trans = 1.0;
+                for (int i = 0; i < M; i++) {
+                    float t = fm0 + stepL * (float(i) + 0.5 + (ji - 0.5) * 0.8);
+                    vec3 p = ro + rd * t;
+                    float sh = 1.0 - clamp(cloudShadowAt(p, sun) * 1.3, 0.0, 0.85);
+                    vec3 mp = p * FOG_WISP_SCALE
+                            + vec3(u_Time * FOG_WISP_SPEED, 0.0, u_Time * FOG_WISP_SPEED * 0.55);
+                    float med = fbm2(mp) * 0.5 + 0.5;
+                    float stepScatter = stepL * med * sh * 0.035;
+                    farCol += trans * stepScatter;
+                    trans *= exp(-0.008 * med * stepL);
+                }
+            }
+        }
+    }
+
+    return (nearCol + farCol) * beam * mie * GODRAY_STRENGTH * rainDim;
+}

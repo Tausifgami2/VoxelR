@@ -1,0 +1,145 @@
+// ============================================================================
+// Aetheria 07-underwater — Submerged Atmosphere & Visuals.
+// Realistic immersion when the camera is underwater:
+//
+// 1. Depth-dependent murky teal extinction (Beer-Lambert exponential fog)
+// 2. Animated caustic projections on submerged blocks
+// 3. Volumetric god-ray shafts piercing through water waves
+// 4. Floating marine snow / dust motes drifting through the water column
+// 5. Undulating ceiling shimmer when looking up at the water surface
+// ============================================================================
+
+// --- 1. Underwater Murk & Depth Extinction -----------------------------------
+vec3 underwaterExtinction(vec3 col, vec3 ro, RayHit hit, float dist) {
+    float depthBelowSurf;
+    if (hit.waterSurfY > -1e5) {
+        depthBelowSurf = clamp((hit.waterSurfY - ro.y) / 20.0, 0.0, 1.0);
+    } else {
+        depthBelowSurf = 0.6;
+    }
+
+    // Depth color gradient: bright jade near surface -> deep dark teal in deep water
+    vec3 waterMurk = mix(UW_SHALLOW_COL, UW_DEEP_COL, depthBelowSurf);
+
+    // Exponential distance extinction (water scatters and absorbs quickly).
+    // The murk is scaled by depth below the surface, so water stays CLEAR right
+    // under the camera/surface — jade shallows, tea-green depths — instead of a
+    // blanket green wash the moment you submerge.
+    float extinction = 1.0 - exp(-dist * WATER_EXTINCT_DIST);
+    float murk = extinction * mix(0.20, 1.0, depthBelowSurf);
+    return mix(col, waterMurk, clamp(murk, 0.0, 0.97));
+}
+
+// --- 2. Underwater Caustic Patches -------------------------------------------
+vec3 underwaterCausticPatches(RayHit hit, vec3 sun) {
+    if (!hit.hit) return vec3(0.0);
+    float facing = clamp(dot(hit.normal, sun), 0.0, 1.0);
+    if (facing < 0.03 || sun.y < 0.01) return vec3(0.0);
+
+    float c = aetheriaCausticsAt(hit.pos, sun, hit.waterSurfY);
+    vec3 cCol = vec3(0.70, 0.98, 0.88);
+    return cCol * c * facing * 0.75;
+}
+
+// --- 3. Floating Marine Dust Motes -------------------------------------------
+vec3 underwaterMotes(vec3 ro, vec3 rd, float maxDist) {
+    vec3 accum = vec3(0.0);
+    float dist = min(maxDist, 18.0);
+    float stepL = dist / float(UW_MOTE_SAMPLES);
+    float ji = hash12(vec2(gl_GlobalInvocationID.xy) + 88.0);
+
+    for (int i = 0; i < UW_MOTE_SAMPLES; i++) {
+        float t = stepL * (float(i) + 0.5 + (ji - 0.5) * 0.85);
+        vec3 p = ro + rd * t;
+        // Drifting motion: downward slow sink + gentle horizontal current
+        p.y -= u_Time * 0.12;
+        p.x += sin(u_Time * 0.3 + p.z * 0.4) * 0.15;
+
+        vec3 cell = floor(p * 0.7);
+        float h = hash13(cell);
+
+        if (h > 0.982) {
+            float twinkle = 0.55 + 0.45 * sin(u_Time * 2.8 + h * 90.0);
+            float distAtten = 1.0 - (t / dist);
+            accum += vec3(0.82, 0.94, 0.98) * twinkle * distAtten * 0.45;
+        }
+    }
+    return accum;
+}
+
+// --- 4. Ceiling Shimmer (looking upward at water surface) --------------------
+vec3 underwaterCeilingShimmer(vec3 rd, RayHit hit, vec3 sun) {
+    if (rd.y < 0.12 || hit.waterSurfY < -1e5) return vec3(0.0);
+
+    float upness = smoothstep(0.12, 0.80, rd.y);
+    vec2 waveUv = vec2(hit.pos.x, hit.pos.z) * 0.5 + vec2(u_Time * 0.06);
+    vec3 n = aetheriaGerstnerNormal(waveUv, u_Time, 4);
+
+    // Total internal reflection rim & sun glint through waves
+    float glint = pow(max(dot(reflect(rd, n), sun), 0.0), 38.0);
+    vec3 shimmerCol = mix(vec3(0.60, 0.88, 0.92), vec3(1.0, 0.98, 0.90), glint);
+
+    return shimmerCol * upness * (0.35 + glint * 1.5);
+}
+
+// --- 5. Volumetric Underwater Light Shafts -----------------------------------
+// Integrates scattered sunlight through the water column. The wavy surface
+// valves light entry; a cheap water-medium noise makes shafts read as
+// volumetric cones that taper and fade with depth (not a flat glow).
+vec3 underwaterLightShafts(vec3 ro, vec3 rd, float dist, vec3 sun) {
+    float sd = dot(rd, sun);
+    if (sd < 0.12 || sun.y < 0.02) return vec3(0.0);
+
+    float marchDist = min(dist, 30.0);
+    float stepL = marchDist / float(UW_SHAFT_SAMPLES);
+    float ji = hash12(vec2(gl_GlobalInvocationID.xy) + 52.0);
+
+    float trans = 1.0;
+    vec3 accum = vec3(0.0);
+
+    for (int i = 0; i < UW_SHAFT_SAMPLES; i++) {
+        float t = stepL * (float(i) + 0.5 + (ji - 0.5) * 0.8);
+        vec3 p = ro + rd * t;
+
+        // Wave surface valve: how much sun passes through the wavy surface
+        // at the point where the shaft ray crosses it.
+        vec3 wn = aetheriaGerstnerNormal(p.xz * 0.35 + vec2(u_Time * 0.05), u_Time, 3);
+        float waveValve = smoothstep(-0.3, 0.6, dot(wn, sun));
+
+        // Depth attenuation (water absorbs/scatters quickly)
+        float depthDecay = 1.0 - smoothstep(0.0, marchDist, t);
+
+        // Water medium noise: motes/murk that make the shaft volumetric
+        float medium = vnoise(vec3(p.xz * 0.09, u_Time * 0.5));
+
+        float scatter = waveValve * depthDecay * (0.45 + medium * 0.65);
+        accum += trans * scatter * stepL * 0.085;
+        trans *= exp(-0.025 * stepL);
+    }
+
+    vec3 shaftCol = mix(vec3(0.70, 0.95, 0.92), vec3(1.0, 0.98, 0.85),
+                        smoothstep(0.05, 0.45, sun.y));
+    return shaftCol * accum * pow(max(sd, 0.0), 3.5) * 1.4;
+}
+
+// --- Composite Underwater System --------------------------------------------
+vec3 applyUnderwater(vec3 col, vec3 ro, vec3 rd, RayHit hit, float dist) {
+    vec3 sun = normalize(u_SunDir);
+
+    // 1. Base murky teal water extinction
+    col = underwaterExtinction(col, ro, hit, dist);
+
+    // 2. Caustic patterns on submerged terrain blocks
+    col += underwaterCausticPatches(hit, sun);
+
+    // 3. Floating luminous motes
+    col += underwaterMotes(ro, rd, dist);
+
+    // 4. Upward surface ceiling shimmer
+    col += underwaterCeilingShimmer(rd, hit, sun);
+
+    // 5. Volumetric light shafts through the waves
+    col += underwaterLightShafts(ro, rd, dist, sun);
+
+    return col;
+}

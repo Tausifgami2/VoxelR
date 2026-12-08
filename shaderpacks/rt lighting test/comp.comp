@@ -1,0 +1,45 @@
+// ============================================================================
+// rt lighting test — pass 'vmcomp'  (full resolution, LAST post pass = display)
+//
+// Composites the volumetric pass over the (already ray-traced-lit) march image:
+//   surface pixels (alpha >= 0.5):  rgb = base * Ta + S,  alpha = 1
+//   sky pixels     (alpha <  0.5):  rgb = S (premultiplied), alpha = 1 - Ta
+// SRC_ALPHA blending places the shaft over the vanilla sky: out = S + sky * Ta.
+// ============================================================================
+uniform sampler2D u_MainColor;      // full-res march color (unit 13)
+uniform sampler2D u_MainDepth;      // full-res march clip depth (unit 14)
+uniform sampler2D u_PassColor_vol;  // vec4(scatter.rgb, transmittance) from 'vol'
+
+vec4 voxelr_pass(ivec2 pixel, vec3 rayDir, inout RayHit hit) {
+    ivec2 psz = imageSize(u_PassColor);
+    vec2  uv  = (vec2(pixel) + 0.5) / vec2(psz);
+
+    vec4 base = texture(u_MainColor, uv);
+    float dc   = texture(u_MainDepth, uv).r;
+    // Depth-aware 5-tap upsample: smooths the half-res scatter AND stops it
+    // bleeding across a foreground silhouette (no halo around objects).
+    vec4 vol  = vm_bilateral5(u_PassColor_vol, u_MainDepth, uv, dc);
+    vec3 S = vol.rgb;
+    float T = clamp(vol.a, 0.0, 1.0);
+
+    // Keep the march depth so the blit writes a correct depth for later draws.
+    hit.clipDepth = texture(u_MainDepth, uv).r;
+
+#if VM_DEBUG_VOL == 1
+    return vec4(S, 1.0);                       // raw scattered radiance
+#elif VM_DEBUG_VOL == 2
+    return vec4(vec3(1.0 - T), 1.0);           // medium opacity
+#elif VM_DEBUG_VOL == 3
+    return vec4(vec3(T), 1.0);                 // transmittance
+#elif VM_DEBUG_VOL == 4
+    return vec4(base.rgb, 1.0);                // ray-traced surface lighting only
+#else
+    float a = base.a;
+    float Ta = mix(1.0, T, VM_ABSORB);   // how much the medium darkens the base
+    if (a < 0.5) {
+        // Sky: premultiplied scatter over the vanilla sky; coverage = 1 - T.
+        return vec4(S, 1.0 - Ta);
+    }
+    return vec4(base.rgb * Ta + S, 1.0);
+#endif
+}

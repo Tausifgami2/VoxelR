@@ -1,0 +1,101 @@
+// ============================================================================
+// rt lighting test — pass 'gi'  (reduced resolution, PRE, selfFeedback)
+//
+// Runs BEFORE the main march. Traces its own primary ray, then accumulates TWO
+// low-frequency signals into one buffer:
+//
+//   * ONE-BOUNCE GI — cosine-hemisphere rays gather real bounced light.
+//   * TRACED BLOCK LIGHT — vm_tracedBlockLightSoft() area-samples every nearby
+//     emitter (a random point in its cube + one shadow ray). One frame alone is
+//     soft/noisy; the temporal accumulation below turns it into a smooth
+//     penumbra, which is why lantern shadows look natural instead of hard and
+//     binary. Doing this here (half res) is also ~4x cheaper than per full-res
+//     pixel.
+//
+// The two signals are combined and TEMPORALLY ACCUMULATED: reprojected by the
+// hit point, rejected when the hit depth jumps. Output `rgb` is the final
+// indirect+block color; the main pass just adds it. `a` = hit distance + 1
+// (>0 = valid) and drives the history rejection.
+//
+// The SUN is deliberately NOT accumulated here: it is a crisp, deterministic
+// ray, so it is shaded at FULL resolution in main.comp (a half-res sun shadow
+// is what made edges look blocky). Only the genuinely low-frequency terms
+// (one-bounce GI + soft block light) live in this reduced-res buffer.
+// ============================================================================
+
+vec4 voxelr_pass(ivec2 pixel, vec3 rayDir, inout RayHit hit) {
+    vec3 ro = u_CameraPos;
+    vec3 rd = rayDir;
+
+    RayHit ph;
+    voxelr_trace(ro, rd, u_FogFar, ph);
+
+    bool valid = ph.hit && ph.kind == 0u && ph.waterAlpha < 0.0;
+
+    vec3 lit = vec3(0.0);
+    if (valid) {
+        vec3 n = normalize(ph.normal);
+        vec3 p = ph.pos + n * VM_RAY_EPS;
+        vec2 seed = vec2(pixel) * 0.1731 + vm_frameOffset() * 7.3;
+
+        lit = vec3(0.0);
+        lit += vm_gi(p, n, seed) * VM_GI;
+#if VM_GI_BLOCK
+        lit += vm_tracedBlockLightSoft(p, n, seed + 11.0) * VM_BLOCK_LIGHT;
+#endif
+        // Firefly clamp: a single unlucky ray landing on a bright emitter must
+        // not survive as a white speck. Capping one sample before it enters the
+        // accumulation buffer is what removes the residual salt-and-pepper.
+        lit = clamp(lit, vec3(0.0), vec3(VM_FIREFLY_CLAMP));
+    }
+
+    vec4 cur = vec4(lit, valid ? (ph.t + 1.0) : 0.0);
+
+#if VM_GI_TEMPORAL
+    if (valid) {
+        vec4 hClip = u_PrevViewProjection * vec4(ph.pos, 1.0);
+        if (hClip.w > 1e-6) {
+            vec2 prevUv = (hClip.xy / hClip.w) * 0.5 + 0.5;
+            if (prevUv.x > 0.0 && prevUv.x < 1.0 && prevUv.y > 0.0 && prevUv.y < 1.0) {
+                // Depth-matched 3x3 history gather. Instead of bilinearly mixing
+                // whatever sits at the reprojected texel (which smears a just-moved
+                // object's colour into the revealed background = "after image"),
+                // only history texels whose stored hit depth MATCHES this frame's
+                // are trusted. If none match, the history is a disocclusion and is
+                // dropped entirely.
+                ivec2 hsz = textureSize(u_PassSelf, 0);
+                ivec2 hc0 = ivec2(prevUv * vec2(hsz));
+                vec4  hist = vec4(0.0);
+                float hw   = 0.0;
+                float bestDelta = 1e9;
+                for (int oy = -1; oy <= 1; oy++) {
+                    for (int ox = -1; ox <= 1; ox++) {
+                        ivec2 tp = clamp(hc0 + ivec2(ox, oy), ivec2(0), hsz - 1);
+                        vec4  h  = texelFetch(u_PassSelf, tp, 0);
+                        if (h.a > 0.5) {
+                            float dv = abs(h.a - cur.a);
+                            bestDelta = min(bestDelta, dv);
+                            float w = 1.0 / (1.0 + dv * 8.0);
+                            hist += h * w;
+                            hw   += w;
+                        }
+                    }
+                }
+                bool close = hw > 1e-4 && bestDelta < VM_GI_REJECT * max(cur.a, 1.0);
+                if (close) {
+                    vec4 hAvg = hist / hw;
+#if VM_GI_CLIP_ON
+                    vec3 lo = cur.rgb * (1.0 - VM_GI_CLIP) - VM_GI_FLOOR;
+                    vec3 hi = cur.rgb * (1.0 + VM_GI_CLIP) + VM_GI_FLOOR;
+                    cur = vec4(mix(clamp(hAvg.rgb, min(lo, hi), max(lo, hi)), cur.rgb, VM_GI_BLEND), cur.a);
+#else
+                    cur = vec4(mix(hAvg.rgb, cur.rgb, VM_GI_BLEND), cur.a);
+#endif
+                }
+            }
+        }
+    }
+#endif
+
+    return cur;
+}

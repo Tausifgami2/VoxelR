@@ -1,0 +1,198 @@
+// ============================================================================
+// Aetheria 09-screen-effects — Screen-Space Optics & Transitions.
+// Realistic camera / lens physical interaction:
+//
+// 1. Physical rain droplets: delicate clear water beads on glass with
+//    meniscus refraction shading, thin rim highlights, pinpoint specular gleam,
+//    and fading sliding trails (no plastic-bubble look).
+// 2. Exit-water splash transition: water sheet draining top-to-bottom with
+//    sloshing swells, wavy meniscus line, and rolling beads when emerging.
+// 3. Occluded Sun Flare: ONLY visible when directly looking at the unoccluded sun
+//    in the open sky (never penetrates through solid blocks or walls).
+// ============================================================================
+
+// --- 1. Physical Rain Droplets on Camera Lens -------------------------------
+// Teardrop beads (pear shapes, not bubbles) with per-cell random spill timing,
+// meandering slide paths, wet streaks, meniscus rim and a specular catchlight.
+// buildDrops renders one droplet scale; applyRainDroplets layers three scales
+// (big near beads, medium, fine mist) so the glass fills like a car windshield.
+void buildDrops(inout vec3 col, vec2 px, vec2 sz, float rainFactor,
+                float cellSize, float sizeK, float intensity) {
+    if (intensity <= 0.002) return;
+
+    float rainIntensity = smoothstep(0.02, 0.40, rainFactor);
+    vec2 cell = floor(px / cellSize);
+    float cH = hash12(cell);
+
+    // Per-cell random spill schedule: drops stick visibly, then each starts
+    // sliding on its own delay (never all at once).
+    float period = (3.2 + cH * 4.0) / (0.35 + rainFactor * 0.85);
+    float life = fract((u_Time + cH * 13.0) / period);
+    float dwellEnd = 0.15 + cH * 0.35;
+    float slideEnd = dwellEnd + 0.65;
+    float appears = smoothstep(dwellEnd, dwellEnd + 0.08, life)
+                  * (1.0 - smoothstep(slideEnd, slideEnd + 0.15, life));
+    appears *= intensity * rainIntensity;
+    if (appears <= 0.002) return;
+
+    // Random size: small -> medium -> occasional giant drops.
+    float sizeRand = hash12(cell + 9.77);
+    float radius = cellSize * (0.035 + sizeRand * 0.030) * sizeK;
+    if (sizeRand > 0.82) radius *= 1.45;
+    radius = clamp(radius, 2.5, 22.0);
+
+    // Slide downward along a meandering path (not a straight vertical line).
+    float slideFrac = smoothstep(dwellEnd, slideEnd, life);
+    float slideDist = slideFrac * cellSize * 1.55;
+    vec2 anchor = (cell + hash12(cell + 4.12) * 0.8) * cellSize;
+
+    float wobX = sin(cH * 40.0 + 0.05 * slideDist) * cellSize * 0.10
+               + sin(cH * 17.0 + 0.012 * slideDist) * cellSize * 0.16;
+    vec2 dropPos = anchor + vec2(wobX, slideDist);
+
+    vec2 delta = px - dropPos;
+
+    // Pear teardrop SDF: round body, narrower rounded top (points up).
+    // NOTE: a plain circle fails here — the centre must be inside the bead.
+    vec2 p = vec2(delta.x, -delta.y);
+    vec2 a  = vec2(0.0, 0.30 * radius);   // top cap centre
+    vec2 b  = vec2(0.0, -0.85 * radius);  // bottom bulge centre
+    vec2 pa = p - a;
+    vec2 ba = b - a;
+    float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    float cap    = length(pa - ba * h) - radius * 0.34;
+    float bottom = length(p - b) - radius * 0.86;
+    float d = min(cap, bottom);
+
+    float inside = smoothstep(radius * 0.55, 0.0, d);
+    if (inside <= 0.003) {
+        // Wet streak behind the drop along its meandering path.
+        if (slideFrac > 0.03) {
+            float trailY = max(px.y - anchor.y, 0.0);
+            float pathX = anchor.x
+                        + sin(cH * 40.0 + 0.05 * trailY) * cellSize * 0.10
+                        + sin(cH * 17.0 + 0.012 * trailY) * cellSize * 0.16;
+            float td = abs(px.x - pathX);
+            float trailMask = smoothstep(radius * 0.30, 0.0, td)
+                            * smoothstep(dropPos.y, dropPos.y - radius * 5.0, px.y)
+                            * slideFrac;
+            col = mix(col, col * 0.50 + vec3(0.05, 0.09, 0.08),
+                      trailMask * appears * 0.35);
+        }
+        return;
+    }
+
+    // --- Lens optics: clear water bead ---
+    // 1. Body curvature: upper half catches bright sky light, lower half is
+    //    dense meniscus that darkens and compresses what's behind it.
+    float v = clamp(delta.y / radius, -1.0, 1.0);
+    vec3 beadHi = col * 1.05 + vec3(0.06, 0.09, 0.07);
+    vec3 beadLo = col * vec3(0.52, 0.60, 0.56) + vec3(0.02, 0.06, 0.05);
+    vec3 bodyShade = mix(beadLo, beadHi, 1.0 - smoothstep(-0.2, 1.1, v));
+    col = mix(col, bodyShade, inside * 0.88 * appears);
+
+    // 2. Meniscus rim: crisp bright edge ring at the bead boundary.
+    float rim = exp(-pow(d / (radius * 0.09), 2.0));
+    col += vec3(0.80, 0.90, 0.96) * rim * 0.55 * appears;
+
+    // 3. Contact shadow on the glass just under the bead.
+    float cShadow = exp(-pow((d - radius * 0.10) / (radius * 0.13), 2.0))
+                    * (1.0 - smoothstep(-0.4, 0.8, v));
+    col *= (1.0 - cShadow * 0.28 * appears);
+    col += vec3(0.02, 0.04, 0.03) * cShadow * 0.10 * appears;
+
+    // 4. Single subtle specular catchlight (offset, not a neon fly).
+    vec2 glintP = delta + vec2(radius * 0.30, radius * 0.45);
+    float glint = exp(-pow(length(glintP) / (radius * 0.28), 2.0));
+    col += vec3(0.90, 0.94, 1.0) * glint * 0.30 * appears;
+}
+
+void applyRainDroplets(inout vec3 col, vec2 px, vec2 sz, float rainFactor) {
+    if (u_Weather <= 0 || rainFactor <= 0.001) return;
+    // Three droplet scales: big near beads, medium beads, fine mist (heavier
+    // rain adds more scales so the glass fills up progressively).
+    buildDrops(col, px, sz, rainFactor, RAIN_CELL_SIZE, 1.00, 1.0);
+    buildDrops(col, px, sz, rainFactor, RAIN_CELL_SIZE * 0.55, 0.62,
+               smoothstep(0.10, 0.45, rainFactor));
+    buildDrops(col, px, sz, rainFactor, RAIN_CELL_SIZE * 0.30, 0.30,
+               smoothstep(0.35, 0.75, rainFactor));
+}
+
+// --- 2. Exit-Water Splash Transition -----------------------------------------
+vec3 aetheriaExitWaterSplash(vec3 col, vec2 px, vec2 sz, float dayMix) {
+    float age = u_SurfaceBreakAge;
+    if (age <= 0.0 || age > SPLASH_DURATION || u_Underwater != 0) return col;
+
+    float weight = smoothstep(0.0, 0.08, age)
+                 * (1.0 - smoothstep(1.10, SPLASH_DURATION, age));
+    if (weight <= 0.001) return col;
+
+    float drainFrac = smoothstep(0.08, SPLASH_DURATION * 0.75, age);
+    float fromTop   = 1.0 - px.y / sz.y;
+    float covered   = 1.0 - smoothstep(0.0, 0.22, fromTop - drainFrac);
+
+    vec3 waterFilmColor = mix(vec3(0.03, 0.10, 0.11),
+                              vec3(0.16, 0.42, 0.36), 0.35 + dayMix * 0.45);
+
+    col = mix(col, clamp(col * 0.45 + waterFilmColor * 0.55, 0.0, 1.0),
+              weight * covered * 0.88);
+
+    // Sloshing wave swells rolling down the screen
+    for (int i = 0; i < 2; i++) {
+        vec2 scap = floor(px / SPLASH_SWELL_SIZE) + vec2(float(i) * 6.71, 4.1);
+        float s = hash12(scap);
+        vec2 sc = (floor(px / SPLASH_SWELL_SIZE) + hash12(scap + 2.3)) * SPLASH_SWELL_SIZE
+                + vec2(float(i) * SPLASH_SWELL_SIZE * 0.5, 0.0);
+        sc.y += (age / SPLASH_DURATION) * SPLASH_SWELL_SIZE * (0.85 + s * 1.3)
+              + sin(u_Time * 2.2 + s * 16.0) * 10.0;
+
+        float swx = 0.32 + s * 0.35;
+        float sd  = length((px - sc) / vec2(SPLASH_SWELL_SIZE * swx, SPLASH_SWELL_SIZE * 0.32));
+        float swell = smoothstep(1.0, 0.15, sd) * covered;
+        col = mix(col, clamp(col * 0.38 + waterFilmColor * 0.62, 0.0, 1.0),
+                  swell * 0.55 * weight);
+    }
+
+    // Wavy meniscus boundary line
+    float wob = sin(fromTop * 24.0 + u_Time * 3.2) * 0.028;
+    float meniscus = smoothstep(0.032, 0.0, abs((fromTop - drainFrac) + wob)) * covered;
+    col += vec3(0.82, 0.96, 1.00) * meniscus * 0.20 * weight;
+
+    // Rolling water beads
+    const float BW = 200.0;
+    vec2 bcell = floor(px / BW);
+    vec2 bpos = (bcell + hash12(bcell + 3.17) * 0.8) * BW;
+    bpos.y += (age / SPLASH_DURATION) * BW * 0.65;
+    float bd = length((px - bpos) / BW);
+    float bead = smoothstep(0.048, 0.010, bd) * (1.0 - drainFrac);
+    col = mix(col, clamp(col * 0.70 + waterFilmColor * 0.55, 0.0, 1.0),
+              bead * 0.58 * weight);
+
+    float bGlint = exp(-pow((bd * BW - 0.28 * BW * 0.35) / (BW * 0.1), 2.0)) * bead;
+    col += vec3(0.94, 0.98, 1.00) * bGlint * 0.18 * weight;
+
+    return col;
+}
+
+// --- 3. Occluded Sun Flare & Anamorphic Streak --------------------------------
+// Strictly returns 0 if hitSomething is true (sun is behind a solid block/wall)
+vec3 aetheriaSunFlareOverlay(vec3 rd, vec3 sun, float dayMix, bool hitSomething) {
+    if (hitSomething) return vec3(0.0); // fully blocked by any solid block or wall
+    if (dayMix <= 0.01) return vec3(0.0);
+
+    float sd = dot(rd, sun);
+    if (sd <= SUN_GATE) return vec3(0.0);
+
+    float lowSun = 1.0 - smoothstep(0.04, 0.46, sun.y);
+    vec3 warmColor = mix(vec3(1.0, 0.95, 0.80), vec3(1.0, 0.60, 0.28), lowSun);
+
+    // Anamorphic horizontal streak
+    vec3 sr = normalize(vec3(rd.x, rd.y * SUN_STREAK_SQUEEZE, rd.z));
+    float streak = pow(max(dot(sr, sun), 0.0), SUN_STREAK_POWER) * 0.24;
+
+    // Soft corona halo
+    float halo = pow(max(sd, 0.0), SUN_HALO_POWER) * 0.06;
+
+    float rainDim = 1.0 - u_RainFactor * 0.80;
+    return (warmColor * streak + warmColor * halo) * dayMix * rainDim;
+}

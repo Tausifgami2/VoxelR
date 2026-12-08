@@ -1,0 +1,567 @@
+// ============================================================================
+// rt lighting test — 'light.comp'  (hooks target)
+//
+// Shared, core-symbol-aware helpers used by the main-march override (main.comp),
+// the GI pre pass (gi.comp) and the volumetric pass (vol.comp). Everything that
+// touches world data (light buffers, spatial bounds, voxelr_trace) must live
+// here, NOT in header.comp: the header is spliced before those symbols exist.
+//
+//   vm_inside(x)                 is x inside the march's chunk region?
+//   vm_blockLight(cell)          BLOCK component of the vanilla field, 0 outside.
+//   vm_skyOnlyLight(cell)        SKY+AMBIENT component only (no block term).
+//   vm_emissionColor(blockId)    an emitter block's own glow (level + palette).
+//   vm_tracedGlow(p)             nearby emitters' radiance, no shadow ray (cheap).
+//   vm_tracedBlockLight(p,n)     traced light: attenuation + ndl + real shadow.
+//   vm_sunVisibility(p,sun,seed) one (or more) cutout-aware sun shadow rays.
+//   vm_gi(p,n,seed)              one cosine-hemisphere bounce of real light.
+//
+// The host does NOT declare the per-block emission table (that stays a pack
+// choice, matching aetheria/elysium), so this pack declares it here. The host
+// still binds it to unit 9 every frame in setCommonUniforms().
+// ============================================================================
+
+layout(binding = 9) uniform usamplerBuffer buf_BlockEmission;
+
+// ---------------------------------------------------------------------------
+// Core hook: cutout / translucency decision for a marched hit.
+//
+// The core march normally drops a hit whose sampled texel alpha is < 0.5, so
+// alpha-mapped plants/leaves punch through. Glass, stained glass and panes store
+// fractional/zero alpha across most of a face (vanilla glass is mostly alpha 0;
+// stained glass is mostly alpha ~0.4), so with the plain test a shadow/GI ray
+// registers ONLY the opaque border texels: the light arrives untinted through the
+// transparent middle and the border casts a tinted OUTLINE shadow — exactly the
+// "glass outline shadow, but the light gets no colour" artefact.
+//
+// We override it so that while a SECONDARY ray is marching (voxelr_penetrating,
+// set by vm_traceThru below) a transmissive material registers even on a
+// sub-cutout texel. vm_transmit / vm_bounceRay then tint + attenuate the pane
+// uniformly, so the transmitted light itself takes the stain colour and there is
+// no outline. The PRIMARY ray (main.comp) never sets the flag, so glass still
+// renders see-through.
+bool voxelr_cutout(uint blockId, float alpha) {
+    if (alpha >= 0.5) return true;
+    return voxelr_penetrating && voxelr_material(blockId).transparency > 0.0;
+}
+
+// Trace a SECONDARY ray (sun shadow, traced block light, GI, volumetric glow).
+// Marks it penetrating for the duration of the trace so a translucent pane below
+// the cutout threshold still registers and the caller can walk through it. Never
+// used for the primary ray, which must keep the see-through cutout look.
+void vm_traceThru(vec3 ro, vec3 rd, float maxDist, out RayHit h) {
+    voxelr_penetrating = true;
+    voxelr_trace(ro, rd, maxDist, h);
+    voxelr_penetrating = false;
+}
+
+// Inside test mirroring readLight's index math (chunk space; .y is Z, .z is Y).
+bool vm_inside(vec3 x) {
+    ivec3 c = ivec3(floor(x)) >> 4;
+    int dx = c.x - u_SpatialOrigin.x;
+    int dz = c.z - u_SpatialOrigin.y;   // uniform .y is the CHUNK-Z origin
+    int dy = c.y - u_SpatialOrigin.z;   // uniform .z is the CHUNK-Y origin
+    return dx >= 0 && dx < u_SpatialSize.x
+        && dz >= 0 && dz < u_SpatialSize.y
+        && dy >= 0 && dy < u_SpatialSize.z;
+}
+
+// Block-light component of the field at a voxel cell. Identical bit layout to
+// the core readLight(), but WITHOUT the sky/ambient terms and WITHOUT the debug
+// branches, so it is safe to use as a pure emission for the volumetric glow.
+// Returns vec3(0) outside the region (readLight returns 1.0 there).
+vec3 vm_blockLight(ivec3 bp) {
+    ivec3 chunkId = bp >> 4;
+    int dx = chunkId.x - u_SpatialOrigin.x;
+    int dz = chunkId.z - u_SpatialOrigin.y;   // uniform .y is the CHUNK-Z origin
+    int dy = chunkId.y - u_SpatialOrigin.z;   // uniform .z is the CHUNK-Y origin
+    if (dx < 0 || dx >= u_SpatialSize.x
+     || dz < 0 || dz >= u_SpatialSize.y
+     || dy < 0 || dy >= u_SpatialSize.z) {
+        return vec3(0.0);
+    }
+
+    uint idx  = uint((dx * u_SpatialSize.y + dz) * u_SpatialSize.z + dy);
+    uint word = texelFetch(buf_lightInfo, int(idx)).x;
+    uint vIdx = uint(((bp.y & 15) << 8) | ((bp.z & 15) << 4) | (bp.x & 15));
+
+    int block = int((word >> 4u) & 0xFu);
+    uint slot = ((word >> 24u) & 0x3Fu) << 16u | ((word >> 8u) & 0xFFFFu);
+    if (slot != 0xFFFFFFu) {
+        uint base = slot * 512u + (vIdx >> 3u);
+        if ((word & 0x40000000u) != 0u) {
+            uint bw = texelFetch(buf_blockLight, int(base)).x;
+            block = int((bw >> ((vIdx & 7u) * 4u)) & 0xFu);
+        }
+    }
+
+    float blockB = lightCurve(float(block) / 15.0) * u_BlockFactor;
+    // Warm emitter ramp (same curve the core uses for the block component).
+    return vec3(blockB,
+                blockB * ((blockB * 0.6 + 0.4) * 0.6 + 0.4),
+                blockB * (blockB * blockB * 0.6 + 0.4));
+}
+
+// Host heightmap sky test. The core keeps a fine (16x16-column) heightmap in
+// the binding-16 buffer's tail: value = topmost non-air Y + 64, 0xFFFFFFFF when
+// the column was not measured. A cell ABOVE that top is above EVERY block in its
+// column, so it is genuinely open to the sky -- and this CANNOT leak, because a
+// cave/roofed cell is always at or below its own column top. We read the core
+// grid directly (same layout/indexing the core march uses for its sky jump).
+//
+// WHY THE PACK NEEDS THIS: the baked light field is not always complete. A
+// section the server capture missed carries the default word (sky 0), and a
+// section captured before the light settled can be stale. Sky exposure feeds the
+// GI sky gate, the occlusion-aware ambient and the volume haze, all of which map
+// it through clamp(sky*3,0,1) -- effectively binary. So one missing section made
+// the whole sky/indirect term snap to black a few blocks from the player. The
+// heightmap is always present, so we fold it in and never report sealed for a
+// cell that is genuinely under open sky.
+bool vm_hmapSky(ivec3 bp) {
+    ivec3 chunkId = bp >> 4;
+    int dx = chunkId.x - u_SpatialOrigin.x;
+    int dz = chunkId.z - u_SpatialOrigin.y;   // uniform .y is the CHUNK-Z origin
+    int dy = chunkId.y - u_SpatialOrigin.z;   // uniform .z is the CHUNK-Y origin
+    if (dx < 0 || dx >= u_SpatialSize.x
+     || dz < 0 || dz >= u_SpatialSize.y
+     || dy < 0 || dy >= u_SpatialSize.z) {
+        return false;                          // outside the region: leave as-is
+    }
+    uint hm = heightmap[uint(dx * u_SpatialSize.y + dz)];
+    if (hm == 0xFFFFFFFFu) return false;       // column unmeasured: don't force
+    return bp.y > int(hm) - 64;
+}
+
+// Raw sky-exposure level at a voxel cell, 0..1 (sky light / 15). Sky exposure is
+// 15 outdoors by DAY AND NIGHT and 0 in a sealed interior, so this is a clean,
+// time-of-day-INDEPENDENT "can this cell see the sky" test. Outside the region
+// there is no data: VM_UNKNOWN_SKY decides (0 = sealed -> cannot leak, safe).
+//
+// The host heightmap is folded in last (it only ever RAISES a cell that is
+// actually above its column's terrain), so open air reads as sky even when the
+// baked data for its section is missing or stale.
+float vm_skyLevel(ivec3 bp) {
+    ivec3 chunkId = bp >> 4;
+    int dx = chunkId.x - u_SpatialOrigin.x;
+    int dz = chunkId.z - u_SpatialOrigin.y;   // uniform .y is the CHUNK-Z origin
+    int dy = chunkId.y - u_SpatialOrigin.z;   // uniform .z is the CHUNK-Y origin
+    if (dx < 0 || dx >= u_SpatialSize.x
+     || dz < 0 || dz >= u_SpatialSize.y
+     || dy < 0 || dy >= u_SpatialSize.z) {
+        return float(VM_UNKNOWN_SKY);
+    }
+    uint idx  = uint((dx * u_SpatialSize.y + dz) * u_SpatialSize.z + dy);
+    uint word = texelFetch(buf_lightInfo, int(idx)).x;
+    uint vIdx = uint(((bp.y & 15) << 8) | ((bp.z & 15) << 4) | (bp.x & 15));
+    int sky = int(word & 0xFu);
+    uint slot = ((word >> 24u) & 0x3Fu) << 16u | ((word >> 8u) & 0xFFFFu);
+    if (slot != 0xFFFFFFu) {
+        uint base = slot * 512u + (vIdx >> 3u);
+        if ((word & 0x80000000u) != 0u) {
+            uint sw = texelFetch(buf_skyLight, int(base)).x;
+            sky = int((sw >> ((vIdx & 7u) * 4u)) & 0xFu);
+        }
+    }
+    float field = float(sky) / 15.0;
+    return vm_hmapSky(bp) ? 1.0 : field;
+}
+
+// SKY+AMBIENT part of readLight(): the identical buffer walk with the block
+// component forced to zero. This is how the pack REPLACES vanilla block
+// lighting instead of double-counting it: use this for ambient, then add the
+// ray-traced emitters on top.
+vec3 vm_skyOnlyLight(ivec3 bp) {
+    if (!vm_inside(bp)) return vec3(float(VM_UNKNOWN_SKY));   // no data outside region
+
+    float sky  = vm_skyLevel(bp);
+    float skyB = lightCurve(sky) * u_SkyFactor;
+    // readLight with blockB == 0: mix(vec3(0), ambient, dim) == ambient * dim.
+    vec3 col = u_AmbientColor * u_DimAmbient;
+    col += u_SkyLightColor * skyB;
+    col = mix(col, vec3(0.75), 0.04);
+    col = clamp(col, 0.0, 1.0);
+    float maxComp = max(max(col.r, col.g), col.b);
+    if (maxComp > 0.0) {
+        float notG = (1.0 - pow(1.0 - maxComp, 4.0)) / maxComp;
+        col = mix(col, col * notG, u_BrightnessFactor);
+    }
+    col = mix(col, vec3(0.75), 0.04);
+#if VM_CAVE_DARK
+    // A sealed interior must be genuinely dark in full-RT (lit only by traced
+    // emitters). Sky exposure 0 == fully enclosed, so mask the vanilla ambient
+    // floor away there. This is time-of-day independent, so it also removes the
+    // "noon cave glows" drift. Outdoors sky is 15 day and night -> no change.
+    // Only the Overworld (no dimension ambient) has this fake floor to remove;
+    // dimensions with their own ambient (Nether/End) keep theirs.
+    float caveMask = (u_DimAmbient <= 0.0)
+                   ? clamp(sky * 3.0, 0.0, 1.0) : 1.0;
+    col *= caveMask;
+#endif
+    return col;
+}
+
+// An emitter block's own glow from the host's emission table (level + palette).
+vec3 vm_emissionColor(uint blockId) {
+    int n = textureSize(buf_BlockEmission);
+    int idx = int(blockId);
+    if (idx < 0 || idx >= n) return vec3(0.0);
+    uint raw = texelFetch(buf_BlockEmission, idx).x;
+    int lvl = int(raw & 0xFFu);
+    if (lvl <= 0) return vec3(0.0);
+    int pal = int((raw >> 8u) & 0xFFu);
+    vec3 c = pal == 1 ? vec3(1.00, 0.94, 0.82)
+           : pal == 2 ? vec3(0.22, 0.62, 1.00)
+           : pal == 3 ? vec3(0.55, 1.00, 0.50)
+           : vec3(1.00, 0.55, 0.22);
+    return c * (float(lvl) / 15.0);
+}
+
+// Nearby emitters' radiance at p WITHOUT a shadow ray. Cheap enough for the
+// medium (per raymarch step) and for GI samples.
+vec3 vm_tracedGlow(vec3 p) {
+    vec3 acc = vec3(0.0);
+    int count = min(u_LightCount, VM_LIGHT_MAX);
+    for (int i = 0; i < count; i++) {
+        vec3 lp; vec3 lc; float radius; float inten;
+        if (!voxelr_lightSource(i, lp, lc, radius, inten)) continue;
+        radius *= VM_LIGHT_RADIUS;
+        float d2 = dot(lp - p, lp - p);
+        if (d2 >= radius * radius) continue;
+        float d = sqrt(d2);
+        float att = 1.0 - d / max(radius, 1e-3);
+        acc += lc * (inten * att * att);
+    }
+    return acc;
+}
+
+// Advance a ray origin from a near-face hit to just PAST the whole voxel it
+// entered, so re-tracing does not immediately self-hit the same pane (which
+// would multiply its tint over and over and turn glass black). `adv` returns how
+// far the origin moved so the caller can shrink its remaining reach.
+vec3 vm_stepPast(vec3 pos, vec3 dir, out float adv) {
+    ivec3 c    = ivec3(floor(pos + dir * 1e-3));   // the cell just ahead = the pane
+    vec3  cmin = vec3(c);
+    vec3  cmax = cmin + 1.0;
+    vec3  tmaxv = vec3(1e20);
+    if (abs(dir.x) > 1e-6) tmaxv.x = ((dir.x >= 0.0 ? cmax.x : cmin.x) - pos.x) / dir.x;
+    if (abs(dir.y) > 1e-6) tmaxv.y = ((dir.y >= 0.0 ? cmax.y : cmin.y) - pos.y) / dir.y;
+    if (abs(dir.z) > 1e-6) tmaxv.z = ((dir.z >= 0.0 ? cmax.z : cmin.z) - pos.z) / dir.z;
+    adv = max(min(min(tmaxv.x, tmaxv.y), tmaxv.z), 0.0) + VM_RAY_EPS;
+    return pos + dir * adv;
+}
+
+// Trace a ray toward a light through TRANSMISSIVE blocks (glass, tinted glass,
+// ice, ...). Returns the transmitted light COLOR: vec3(1) = clear line of sight,
+// vec3(0) = blocked by an opaque block, and a tinted/attenuated color when the
+// path crosses glass. This is what makes light behind tinted glass arrive tinted
+// and cast a COLORED shadow instead of being blocked outright.
+vec3 vm_transmit(vec3 p, vec3 dir, float maxDist) {
+#if VM_TRANSMIT_ON
+    vec3  throughput = vec3(1.0);
+    vec3  ro    = p;
+    float reach = maxDist;
+    for (int i = 0; i < VM_TRANSMIT_MAX; i++) {
+        RayHit sh;
+        vm_traceThru(ro, dir, reach, sh);
+        if (!sh.hit) return throughput;                 // clear: light arrives
+        SurfaceParams m = voxelr_material(sh.blockId);
+        if (m.transparency <= 0.0) return vec3(0.0);    // opaque blocker
+        // Tint the path by the pane's OWN colour (its hue), independently of how
+        // transmissive it is. Clear glass has a near-white albedo so it stays
+        // clear; stained glass (whose albedo IS the stain colour) tints strongly.
+        // Normalise to the peak channel so a bright face cannot boost the
+        // transmitted energy; the pane still attenuates by its transparency.
+        vec3  bc    = max(sh.baseColor, vec3(0.0));
+        float peak  = max(max(bc.r, bc.g), bc.b);
+        vec3  hue   = peak > 1e-4 ? bc / peak : vec3(1.0);
+        vec3  glass = mix(vec3(1.0), hue, VM_TRANSMIT_TINT);
+        throughput *= glass * m.transparency;
+        float adv;
+        ro    = vm_stepPast(sh.pos, dir, adv);           // step past the whole pane
+        reach -= adv;
+        if (reach <= 0.0) return vec3(0.0);
+    }
+    return throughput;                                   // budget exhausted
+#else
+    RayHit sh;
+    voxelr_trace(p, dir, maxDist, sh);
+    return sh.hit ? vec3(0.0) : vec3(1.0);
+#endif
+}
+
+// Occluded variant of vm_tracedGlow: same cheap isotropic falloff, but each
+// emitter is shadow-tested with vm_transmit, so light from inside a sealed hole
+// does NOT leak out. `cap` limits how many (nearest-first) emitters are tested —
+// the volume calls this per raymarch step, so it must stay cheap.
+vec3 vm_glowOccluded(vec3 p, int cap) {
+    vec3 acc = vec3(0.0);
+    int count = min(u_LightCount, cap);
+    for (int i = 0; i < count; i++) {
+        vec3 lp; vec3 lc; float radius; float inten;
+        if (!voxelr_lightSource(i, lp, lc, radius, inten)) continue;
+        radius *= VM_LIGHT_RADIUS;
+        vec3  d    = lp - p;
+        float d2   = dot(d, d);
+        if (d2 >= radius * radius) continue;
+        float dist = sqrt(d2);
+        vec3  dir  = d / max(dist, 1e-4);
+        float x    = dist / max(radius, 1e-3);
+        float win  = pow(max(1.0 - x * x * x * x, 0.0), 2.0);
+        float att  = win / (1.0 + dist * dist * 0.05);
+
+        vec3 vis = vec3(1.0);
+        float reach = dist - VM_LIGHT_SELFBIAS;
+        if (reach > 0.05) vis = vm_transmit(p, dir, reach);
+        acc += lc * (inten * att) * vis;
+    }
+    return acc;
+}
+
+// Traced block light on a surface: inverse-square-ish falloff inside the
+// emitter's radius, cosine term, and (optionally) a REAL shadow ray so walls
+// block the light. This is what replaces the vanilla block-light field.
+vec3 vm_tracedBlockLight(vec3 p, vec3 n) {
+    vec3 acc = vec3(0.0);
+    int count = min(u_LightCount, VM_LIGHT_MAX);
+    for (int i = 0; i < count; i++) {
+        vec3 lp; vec3 lc; float radius; float inten;
+        if (!voxelr_lightSource(i, lp, lc, radius, inten)) continue;
+        radius *= VM_LIGHT_RADIUS;
+        vec3 d = lp - p;
+        float d2 = dot(d, d);
+        if (d2 >= radius * radius) continue;
+        float dist = sqrt(d2);
+        vec3 dir = d / max(dist, 1e-4);
+        float ndl = max(dot(n, dir), 0.0);
+        if (ndl <= 0.0) continue;
+        float att = 1.0 - dist / max(radius, 1e-3);
+        att *= att;
+        vec3 vis = vec3(1.0);
+#if VM_LIGHT_SHADOW
+        // Stop just short of the light's own cell so a solid lamp does not shadow
+        // itself. VM_LIGHT_SELFBIAS is < 1 block on purpose: a cover block right
+        // next to the light must still be inside the traced range.
+        float reach = dist - VM_LIGHT_SELFBIAS;
+        if (reach > 0.05) {
+            vis = vm_transmit(p, dir, reach);   // glass tints this block light
+        }
+#endif
+        acc += lc * (inten * att * ndl) * vis;
+    }
+    return acc;
+}
+
+// Soft, area-sampled variant of vm_tracedBlockLight, designed for the
+// TEMPORALLY ACCUMULATED 'gi' pre pass. Each emitter is sampled at a random
+// point inside its cube (VM_LIGHT_JITTER) and shadowed with one ray; a single
+// frame is therefore noisy/soft, and the temporal accumulation in gi.comp turns
+// that into a smooth penumbra with no residual noise. Falloff is a windowed
+// inverse-square (no hard ring at the radius).
+vec3 vm_tracedBlockLightSoft(vec3 p, vec3 n, vec2 seed) {
+    vec3 acc = vec3(0.0);
+    int count = min(u_LightCount, VM_LIGHT_MAX);
+    for (int i = 0; i < count; i++) {
+        vec3 lp; vec3 lc; float radius; float inten;
+        if (!voxelr_lightSource(i, lp, lc, radius, inten)) continue;
+        radius *= VM_LIGHT_RADIUS;
+
+        // Random point in the emitter's (scaled) cube.
+        vec3 j = vec3(vm_hash12(seed + float(i) * 3.7),
+                      vm_hash12(seed.yx + float(i) * 9.1),
+                      vm_hash12(seed + float(i) * 5.3 + 17.0)) - 0.5;
+        vec3 samplePos = lp + j * (2.0 * VM_LIGHT_JITTER);
+
+        vec3  d    = samplePos - p;
+        float d2   = dot(d, d);
+        if (d2 >= radius * radius) continue;
+        float dist = sqrt(d2);
+        vec3  dir  = d / max(dist, 1e-4);
+        float ndl  = max(dot(n, dir), 0.0);
+        if (ndl <= 0.0) continue;
+
+        float x   = dist / max(radius, 1e-3);
+        float win = pow(max(1.0 - x * x * x * x, 0.0), 2.0);
+        float att = win / (1.0 + dist * dist * 0.05);
+
+        vec3 vis = vec3(1.0);
+#if VM_LIGHT_SHADOW
+        float reach = dist - VM_LIGHT_SELFBIAS;   // < 1 block: covers adjacent walls
+        if (reach > 0.05) {
+            vis = vm_transmit(p, dir, reach);   // glass tints this block light
+        }
+#endif
+        acc += lc * (inten * att * ndl) * vis;
+    }
+    return acc;
+}
+
+// Fraction of the sun reaching p, by tracing cone-jittered shadow rays with the
+// SAME cutout-aware voxelr_trace (alpha holes / leaves pass light) and walking
+// through transmissive blocks (so a pane tints the sun shadow its color).
+vec3 vm_sunVisibility(vec3 p, vec3 sun, vec2 seed) {
+#if VM_SHADOW_RAYS > 1
+    vec3 vis = vec3(0.0);
+    for (int i = 0; i < VM_SHADOW_RAYS; i++) {
+        vec3 d = vm_coneDir(sun, VM_SHADOW_ANGLE, vm_rand2(seed, float(i)));
+        vis += vm_transmit(p, d, VM_SHADOW_DIST);
+    }
+    return vis * (1.0 / float(VM_SHADOW_RAYS));
+#else
+    return vm_transmit(p, sun, VM_SHADOW_DIST);
+#endif
+}
+
+// Sky radiance seen along direction d, used by the fully-ray-traced mode and by
+// GI rays that escape to the sky. Built from the host's fog/sky colours and the
+// vanilla ambient level so it darkens at night instead of being a constant.
+vec3 vm_skyRadiance(vec3 d) {
+    float up = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 horizon = u_FogColor.rgb;
+    vec3 zenith  = u_SkyLightColor;
+    return mix(horizon, zenith, up) * clamp(u_AmbientLight, 0.05, 1.0);
+}
+
+// March a GI/bounce ray, walking THROUGH transmissive blocks (folding their tint
+// into `throughput`). Returns true if the ray escaped with no opaque hit (= sky).
+bool vm_bounceRay(vec3 p, vec3 d, out RayHit gh, out vec3 throughput) {
+    throughput = vec3(1.0);
+    vec3  ro    = p;
+    float reach = VM_GI_DIST;
+    bool  escaped = true;
+    for (int layer = 0; layer <= VM_TRANSMIT_MAX; layer++) {
+        vm_traceThru(ro, d, reach, gh);
+        if (!gh.hit) { escaped = true; break; }
+#if VM_TRANSMIT_ON
+        SurfaceParams gm = voxelr_material(gh.blockId);
+        if (gm.transparency > 0.0 && layer < VM_TRANSMIT_MAX) {
+            // Same tint rule as vm_transmit: the pane's own hue, peak-normalised.
+            vec3  bc   = max(gh.baseColor, vec3(0.0));
+            float peak = max(max(bc.r, bc.g), bc.b);
+            vec3  hue  = peak > 1e-4 ? bc / peak : vec3(1.0);
+            throughput *= mix(vec3(1.0), hue, VM_TRANSMIT_TINT) * gm.transparency;
+            float adv;
+            ro    = vm_stepPast(gh.pos, d, adv);
+            reach -= adv;
+            if (reach <= 0.0) { escaped = false; break; }
+            continue;
+        }
+#endif
+        escaped = false;
+        break;
+    }
+    return escaped;
+}
+
+// Outgoing radiance of the surface a bounce ray landed on: the ambient sky field
+// (occlusion-aware) + traced block light + the surface's own emission + the direct
+// sun landing on it. Shared by every GI bounce, so the 1st and 2nd bounce use the
+// same lighting model.
+vec3 vm_leaf(vec3 gp, vec3 gn, ivec3 gcell, uint blockId, vec2 seed, float skyGate) {
+#if VM_FULL_RT && !VM_GI_SKY_MODE
+    // Unoccluded ray sky: bright, but a sealed cave still follows the sun.
+    vec3 lit = vm_skyRadiance(gn) * (VM_AMBIENT * skyGate);
+#else
+    // Occlusion-aware sky field: sealed interiors stay dark and roughly
+    // time-of-day independent.
+    vec3 lit = vm_skyOnlyLight(gcell) * (VM_AMBIENT * skyGate);
+#endif
+#if VM_GI_GLOW_SHADOW
+    // Block light at the point, shadow-tested so a sealed hole does not leak.
+    lit += vm_tracedBlockLightSoft(gp, gn, seed + 7.7) * VM_BLOCK_LIGHT;
+#else
+    lit += vm_tracedGlow(gp) * VM_BLOCK_LIGHT;
+#endif
+    lit += vm_emissionColor(blockId) * VM_BLOCK_EMISSION;
+#if VM_GI_SUNBOUNCE
+    // Direct sun landing on the point: this is what lets a sunlit floor bleed its
+    // brightness AND colour onto nearby surfaces.
+    vec3 sd = normalize(u_SunDir);
+    float gndl = max(dot(gn, sd), 0.0);
+    if (gndl > 0.0) {
+        lit += vm_sunTint() * vm_sunVisibility(gp, sd, seed + 3.1) * (gndl * VM_SUN);
+    }
+#endif
+    return lit;
+}
+
+// GI: gather the outgoing radiance of whatever the hemisphere rays land on, using
+// the same lighting model as the surface pass. VM_GI_BOUNCES >= 2 adds a SECOND
+// real bounce, so light can travel sun -> floor -> wall -> surface, which is what
+// fills a room from a single shaft instead of only a one-bounce glow.
+vec3 vm_gi(vec3 p, vec3 n, vec2 seed) {
+    vec3 acc = vec3(0.0);
+#if VM_GI_ON && VM_GI_RAYS > 0
+    // Sky gate: if this pixel's own cell cannot see the sky it is inside an
+    // enclosure, so it must receive no indirect SKY ambient (only sun/block
+    // indirect). This is the hard guarantee that a sealed cave stays dark.
+#if VM_GI_SKY_GATE
+    ivec3 pcell   = ivec3(floor(p)) + ivec3(round(n));
+    float skyGate = clamp(vm_skyLevel(pcell) * 3.0, 0.0, 1.0);
+#else
+    float skyGate = 1.0;
+#endif
+    for (int i = 0; i < VM_GI_RAYS; i++) {
+        vec3 d = vm_cosDir(n, vm_rand2(seed, float(i)));
+
+        RayHit gh;
+        vec3   throughput;
+        bool   escaped = vm_bounceRay(p, d, gh, throughput);
+
+        if (!escaped) {
+            vec3  gn    = normalize(gh.normal);
+            vec3  gp    = gh.pos + gn * VM_RAY_EPS;
+            ivec3 gcell = ivec3(floor(gh.pos)) + ivec3(round(gn));
+            vec3  lit   = vm_leaf(gp, gn, gcell, gh.blockId, seed, skyGate);
+
+#if VM_GI_BOUNCES >= 2
+            // Second bounce: VM_GI_RAYS2 cosine rays from the bounce point gather
+            // what IT sees, and that is folded back in. Unrolled because GLSL has
+            // no recursion.
+            vec3 b2 = vec3(0.0);
+            for (int j = 0; j < VM_GI_RAYS2; j++) {
+                vec3 d2 = vm_cosDir(gn, vm_rand2(seed + 41.3, float(j)));
+                RayHit h2;
+                vec3   t2;
+                bool   esc2 = vm_bounceRay(gp, d2, h2, t2);
+                if (!esc2) {
+                    vec3  n2 = normalize(h2.normal);
+                    vec3  p2 = h2.pos + n2 * VM_RAY_EPS;
+                    ivec3 c2 = ivec3(floor(h2.pos)) + ivec3(round(n2));
+                    b2 += t2 * h2.baseColor * vm_leaf(p2, n2, c2, h2.blockId, seed + 17.9, skyGate);
+                }
+#if VM_GI_SKY_ON || VM_FULL_RT
+                else {
+    #if VM_GI_ESCAPE_SKY
+                    vec3  e2   = gp + d2 * VM_GI_DIST;
+                    float msk2 = clamp(vm_skyLevel(ivec3(floor(e2))) * 3.0, 0.0, 1.0);
+                    b2 += t2 * vm_skyRadiance(d2) * (VM_GI_SKY * msk2);
+    #else
+                    b2 += t2 * vm_skyRadiance(d2) * VM_GI_SKY;
+    #endif
+                }
+#endif
+            }
+            lit += (b2 / float(max(VM_GI_RAYS2, 1))) * VM_GI_BOUNCE_GAIN;
+#endif
+            acc += throughput * gh.baseColor * lit;
+        }
+#if VM_GI_SKY_ON || VM_FULL_RT
+        else {
+#if VM_GI_ESCAPE_SKY
+            // A GI ray that ran its full reach without hitting may have reached
+            // open sky OR simply exhausted its reach inside a large ENCLOSED space.
+            // Sample the sky exposure at the escape point: a sealed interior
+            // contributes no sky, so it stays dark and time-of-day stable, while
+            // genuinely open sky still does.
+            vec3  e       = p + d * VM_GI_DIST;
+            float skyMask = clamp(vm_skyLevel(ivec3(floor(e))) * 3.0, 0.0, 1.0);
+            acc += throughput * vm_skyRadiance(d) * (VM_GI_SKY * skyMask);
+#else
+            acc += throughput * vm_skyRadiance(d) * VM_GI_SKY;
+#endif
+        }
+#endif
+    }
+    acc *= 1.0 / float(VM_GI_RAYS);
+#endif
+    return acc;
+}

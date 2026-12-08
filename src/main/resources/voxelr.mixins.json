@@ -1,0 +1,20 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "net.balancinglight.voxelr.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "mixins": [],
+  "client": [
+    "IWorldRendererAccessor",
+    "OptionsSubScreenAccessor",
+    "MixinWorldRenderer",
+    "MixinChunkBuilder",
+    "MixinMinecraftClient",
+    "MixinCancelVanillaChunks",
+    "MixinWorldOpenFlows",
+    "MixinVideoSettingsScreen"
+  ],
+  "injectors": {
+    "defaultRequire": 0
+  }
+}

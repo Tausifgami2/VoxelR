@@ -1,0 +1,24 @@
+{
+  "name": "aetheria",
+  "description": "Aetheria - a study pack for the VoxelR shader API. Not meant for normal play; you can try it, but expect glitches and missing features.",
+  "api": 1,
+  "overrides": ["voxelr_sky", "voxelr_light", "voxelr_main"],
+  "features": [],
+  "files": [
+    { "path": "01-header.comp",         "target": "header" },
+    { "path": "02-noise.comp",          "target": "hooks" },
+    { "path": "03-sky.comp",            "target": "hooks" },
+    { "path": "04-clouds.comp",         "target": "hooks" },
+    { "path": "05-atmosphere.comp",     "target": "hooks" },
+    { "path": "08-shading.comp",        "target": "hooks" },
+    { "path": "06-water-surface.comp",  "target": "hooks" },
+    { "path": "07-underwater.comp",     "target": "hooks" },
+    { "path": "09-screen-effects.comp", "target": "hooks" },
+    { "path": "10-main.comp",           "target": "hooks" }
+  ],
+  "passes": [
+    { "id": "waterRefl", "file": "waterRefl.comp", "stage": "pre", "res": 0.25 },
+    { "id": "dropletsim", "file": "dropletsim.comp", "stage": "pre", "res": 0.35, "selfFeedback": true },
+    { "id": "dropletrefract", "file": "dropletrefract.comp", "stage": "post", "res": 1.0 }
+  ]
+}

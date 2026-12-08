@@ -1,0 +1,17 @@
+{
+  "name": "rt lighting test",
+  "description": "RT lighting test - a study pack for ray-traced lighting, GI and volumetrics. Not meant for normal play; you can try it, but expect glitches and missing features.",
+  "api": 1,
+  "overrides": ["voxelr_main", "voxelr_cutout"],
+  "features": [],
+  "files": [
+    { "path": "header.comp", "target": "header" },
+    { "path": "light.comp",  "target": "hooks" },
+    { "path": "main.comp",   "target": "hooks" }
+  ],
+  "passes": [
+    { "id": "gi",     "file": "gi.comp",   "stage": "pre",  "res": 0.5, "selfFeedback": true },
+    { "id": "vol",    "file": "vol.comp",  "stage": "post", "res": 0.5, "selfFeedback": true },
+    { "id": "vmcomp", "file": "comp.comp", "stage": "post", "res": 1.0 }
+  ]
+}

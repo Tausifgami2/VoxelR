@@ -1,0 +1,150 @@
+// Rain-on-lens post pass — clean-room implementation.
+//
+// A screen-space lattice of water beads sitting on the "glass". Each bead
+// clings for most of its cycle, then releases and slides down its cell,
+// dragging a wet streak that clears the fog behind it. A bead is a tiny lens:
+// the frame sample is bent by the gradient of the bead field, the glass stays
+// foggy outside beads, and the bead interior reveals a sharp image plus a
+// specular glint. Everything is per-pixel; no particle sim, no droplet texture.
+//
+// Interface: reads the march result (u_MainColor) and the wetness/cover buffer
+// from dropletsim (u_PassColor_dropletsim), writes the composited frame.
+
+uniform sampler2D u_MainColor;
+uniform sampler2D u_MainDepth;
+uniform sampler2D u_PassColor_dropletsim;
+
+const float BEND    = 0.045;  // lens bend strength (uv units)
+const float CLOCK   = 0.16;   // bead stick/slide speed
+const float FOG_MAX = 6.5;    // blur radius (px) on a soaked lens
+const float FOG_MIN = 0.6;    // blur radius inside a bead
+
+float sat(float x) { return clamp(x, 0.0, 1.0); }
+
+float ease(float a, float b, float x) {
+    float t = sat((x - a) / (b - a));
+    return t * t * (3.0 - 2.0 * t);
+}
+
+float h1(float x) { return fract(sin(x * 127.1) * 43758.5453); }
+vec2  h2(float x) { return vec2(h1(x), h1(x + 41.73)); }
+
+// One lattice level of beads. p is screen uv (y down). Returns (bead, trail).
+vec2 beadLevel(vec2 p, float t, vec2 cells, float density, float seed) {
+    p *= cells;
+    vec2 id = floor(p);
+    vec2 f  = fract(p) - vec2(0.5, 0.0);
+
+    vec2 r = h2(id.x * 91.7 + id.y * 311.9 + seed);
+    float present = step(1.0 - density, r.y);
+
+    // Life cycle: cling for most of it, then release and slide.
+    float life  = fract(t + r.x);
+    float slide = sat((life - 0.72) / 0.28);
+    float y     = mix(0.16, 1.10, ease(0.0, 1.0, slide));
+
+    // Gentle sway while sliding.
+    float sway = sin(life * 6.2831853 + r.y * 6.2831853) * 0.10 * slide;
+    vec2 c = vec2((r.x - 0.5) * 0.55 + sway, y - 0.5);
+
+    // Teardrop: round body with a narrower upper tail.
+    vec2 q = f - c;
+    float body = length(q * vec2(1.0, 0.80)) - 0.16;
+    float tail = length(q - vec2(0.0, 0.11)) - 0.095;
+    float bead = ease(0.035, 0.0, min(body, tail)) * present;
+
+    // Wet trail above the bead (screen +y is down, so the trail has smaller y).
+    float above = c.y - f.y;
+    float tw = mix(0.030, 0.006, sat(above * 1.8));
+    float trail = ease(tw, 0.0, abs(f.x - c.x))
+                * step(0.0, above)
+                * ease(0.9, 0.0, above)
+                * slide * present;
+
+    return vec2(bead, trail);
+}
+
+// Fine static mist so the glass isn't empty between the big beads.
+float mist(vec2 p, float t) {
+    p *= 34.0;
+    vec2 id = floor(p);
+    vec2 f  = fract(p) - 0.5;
+    vec2 r  = h2(id.x * 57.31 + id.y * 129.77);
+    float d = length(f - (r - 0.5) * 0.6);
+    float flicker = 0.5 + 0.5 * sin(t * 0.3 + r.x * 6.2831853);
+    return ease(0.30, 0.0, d) * r.y * flicker;
+}
+
+// Combined bead coverage + trail, scaled by how wet the glass is.
+vec2 dropField(vec2 uv, float t, float wet) {
+    float m0 = ease(-0.2, 0.50, wet);
+    float m1 = ease(0.25, 0.80, wet);
+    float m2 = ease(0.10, 0.55, wet) * 0.7;
+
+    float s = mist(uv, t) * m0;
+    vec2  a = beadLevel(uv, t, vec2(3.6, 1.4), mix(0.45, 0.90, wet), 0.0) * m1;
+    vec2  b = beadLevel(uv * 1.9 + 0.37, t, vec2(5.2, 1.8), mix(0.30, 0.70, wet), 7.0) * m2;
+
+    float cov = ease(0.25, 0.95, s + a.x + b.x);
+    return vec2(cov, max(a.y, b.y));
+}
+
+// Cheap 5-tap cross blur at the given pixel radius.
+vec3 blurFrame(vec2 uv, float radiusPx) {
+    if (radiusPx <= 0.5) return texture(u_MainColor, uv).rgb;
+    vec2 e = vec2(radiusPx) / vec2(textureSize(u_MainColor, 0));
+    vec3 c = texture(u_MainColor, uv).rgb * 0.4;
+    c += texture(u_MainColor, clamp(uv + vec2(e.x, 0.0), 0.0, 1.0)).rgb * 0.15;
+    c += texture(u_MainColor, clamp(uv - vec2(e.x, 0.0), 0.0, 1.0)).rgb * 0.15;
+    c += texture(u_MainColor, clamp(uv + vec2(0.0, e.y), 0.0, 1.0)).rgb * 0.15;
+    c += texture(u_MainColor, clamp(uv - vec2(0.0, e.y), 0.0, 1.0)).rgb * 0.15;
+    return c;
+}
+
+vec4 voxelr_pass(ivec2 pixel, vec3 rayDir, inout RayHit hit) {
+    ivec2 sz = imageSize(u_PassColor);
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(sz);
+
+    // This pass is the final display image, so it must pass the main march
+    // depth through. Otherwise the presented depth is the seeded 1.0 and
+    // entities stop being occluded by solid terrain.
+    hit.clipDepth = texture(u_MainDepth, uv).r;
+
+    vec4 base = texture(u_MainColor, uv);
+
+    vec4 sim = texture(u_PassColor_dropletsim, uv);
+    float wet = sim.r;
+    if (u_Weather <= 0 && u_RainFactor <= 0.001 && wet <= 0.01) return base;
+
+    float open = sim.g;
+    float rain = sat(wet * 0.85) * open;
+    float t    = u_Time * CLOCK;
+
+    vec2 f = dropField(uv, t, rain);
+    f *= open;
+
+    // Lens normal from the gradient of the bead field.
+    vec2 e = vec2(1.6) / vec2(sz);
+    float gx = dropField(uv + vec2(e.x, 0.0), t, rain).x;
+    float gy = dropField(uv + vec2(0.0, e.y), t, rain).x;
+    vec2 n = vec2(gx - f.x, gy - f.x);
+
+    vec2 off = n * (BEND * mix(0.4, 1.4, f.x));
+
+    // Two-level focus: fog everywhere, sharp inside a bead, a sharper cut
+    // through the fog along a trail.
+    float fog   = mix(2.2, FOG_MAX, rain) * ease(0.02, 0.10, rain);
+    float focus = mix(fog - f.y * 3.5, FOG_MIN, ease(0.08, 0.20, f.x));
+    vec3 col = blurFrame(uv + off, clamp(focus, 0.0, 12.0));
+
+    // Specular catchlight off the bead's lip.
+    vec3 nrm = normalize(vec3(-n * 5.0, 1.0));
+    vec3 sun = normalize(u_SunDir);
+    float spec = pow(max(dot(reflect(rayDir, nrm), sun), 0.0), 220.0);
+    col += vec3(1.0, 0.97, 0.90) * spec * ease(0.15, 0.6, f.x) * 0.8;
+
+    // A touch of light gathering at the lens centre.
+    col *= 1.0 + ease(0.25, 0.8, f.x) * 0.04;
+
+    return vec4(col, base.a);
+}

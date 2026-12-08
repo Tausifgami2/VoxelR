@@ -1,0 +1,200 @@
+// ============================================================================
+// Aetheria 04-clouds — Volumetric ray-marched cumulus clouds (cheap + fluffy).
+// Realistic-fluff recipe (HZD/SebLague/Hillaire lineage) at a fraction of the
+// cost of the old fbm4 + 3D warp + double self-shadow version:
+//   • SHAPE: one warped 2D base field remapped into discrete puffy cells
+//     (remap(b, low, high)) + 3D detail erosion weighted toward cloud rims.
+//   • LIGHTING: Henyey-Greenstein dual-lobe phase + Beer absorption + powder
+//     rim + gradient lighting (density drop toward the viewer) — all computed
+//     from the SAME density sample, zero extra noise evals per step.
+//   • COST: 1 density eval/step (~3 cheap 2D fbms) vs old 3× fbm4, 8 steps
+//     vs 12 → roughly 10× cheaper per sky pixel at higher fidelity.
+// ============================================================================
+
+// Toggle (perf A/B). When false the whole cloud system becomes a no-op:
+// no cloud march, no cloud self-shadow, no terrain cloud-shadow, no far-field
+// god rays (cloud slab gate). Set to true to restore.
+const bool CLOUDS_ENABLED = true;
+
+// --- Generic helpers ---------------------------------------------------------
+
+float cloudRemap(float v, float a, float b) {
+    return clamp((v - a) / max(b - a, 1e-5), 0.0, 1.0);
+}
+
+// Henyey-Greenstein phase lobe (relative, no 4π — scale washes into tuning)
+float cloudHG(float cosT, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / max(pow(1.0 + g2 - 2.0 * g * cosT, 1.5), 1e-4);
+}
+
+// --- Cloud slab intersection -------------------------------------------------
+bool cloudSlabHit(vec3 ro, vec3 rd, out float t0, out float t1) {
+    if (!CLOUDS_ENABLED) return false;
+    if (abs(rd.y) < 1e-5) {
+        if (ro.y < CLOUD_BASE || ro.y > CLOUD_TOP) return false;
+        t0 = 0.0; t1 = 1e9;
+        return true;
+    }
+    float tinv = 1.0 / rd.y;
+    t0 = (CLOUD_BASE - ro.y) * tinv;
+    t1 = (CLOUD_TOP  - ro.y) * tinv;
+    if (t0 > t1) { float tmp = t0; t0 = t1; t1 = tmp; }
+    t0 = max(t0, 0.0);
+    return t1 > t0;
+}
+
+// --- 2D column warp field. Shared by density AND terrain shadows so the
+// shadows break up and drift exactly in step with the visible clouds.
+// `hf` (0..1 distance fade) drops the high-frequency octaves, killing the
+// under-pixel shimmer far clouds get from 25-block cells at horizon range.
+float cloudBaseField(vec2 xz, float hf) {
+    // Wind drift in WORLD units, scaled into noise space (∝ CLOUD_FREQ), so
+    // the apparent drift speed equals CLOUD_WIND blocks/sec — not cells/sec.
+    vec2 drift = vec2(u_Time * CLOUD_WIND, u_Time * CLOUD_WIND * 0.35) * CLOUD_FREQ;
+    vec2 wz = xz * CLOUD_FREQ + CLOUD_FIELD_SEED + drift;
+
+    // Organic domain warp (cheap 2D), attenuated with distance to limit far shimmer
+    vec2 w = vec2(fbm3_2d(wz * 0.35 + CLOUD_WARP_SEED),
+                  fbm3_2d(wz * 0.35 + CLOUD_WARP_SEED + 19.7));
+    vec2 wq = wz + (w - 0.5) * mix(CLOUD_WARP_AMT, CLOUD_WARP_AMT * 0.25, hf);
+
+    // Base FBM as explicit octaves so distance can drop the high frequencies
+    float o1 = vnoise2(wq);
+    float o2 = vnoise2(wq * 2.0);
+    float o3 = vnoise2(wq * 4.0);
+    float f2 = mix(1.0, 0.25, hf);
+    float f3 = mix(1.0, 0.0,  hf);
+    return (0.5 * o1 + 0.25 * f2 * o2 + 0.125 * f3 * o3)
+           / (0.5 + 0.25 * f2 + 0.125 * f3);
+}
+
+// Coverage remap of the base field into 0..1 (shared by density + shadows)
+float cloudCoverage(vec2 xz, float hf) {
+    float cover = clamp(CLOUD_COVER + u_RainFactor * 0.28, 0.0, 0.98);
+    float low  = 1.0 - cover;
+    float high = low + CLOUD_SHAPE_AMOUNT * (1.0 - low);
+    return cloudRemap(cloudBaseField(xz, hf), low, high);
+}
+
+// --- Cloud density at a world position (0..1) --------------------------------
+// Remapped 2D cells → discrete cauliflower puffs; vertical profile gives flat
+// bases and rounded/scraggly tops; detail erosion is weighted toward the rims.
+// `farFade` (0..1) flattens far clouds and quiets their noisy rim detail.
+float cloudDensityAt(vec3 pos, float farFade) {
+    float h = (pos.y - CLOUD_BASE) / CLOUD_THICKNESS;
+
+    // Discrete puffy cells from the remapped 2D column field
+    float cells = cloudCoverage(pos.xz, farFade);
+
+    // Vertical profile: flat base for every cell, but tops TOWER with density —
+    // dense cores push high (cumulus towers), weak cells stay low and thin.
+    // At distance towers flatten (real far cumulus read as banks, not stalks).
+    float tower = mix(smoothstep(0.0, 1.0, cells), 0.25, farFade);
+    float bot = smoothstep(0.0, 0.10, h);
+    float top = 1.0 - smoothstep(0.30 + 0.35 * (1.0 - tower), 1.0, h);
+    float vert = bot * top;
+
+    // 3D detail noise: wisps concentrated on rims (more erosion toward the top)
+    float detail = vnoise(pos * CLOUD_DETAIL_FREQ + vec3(u_Time * 0.25, 0.0, u_Time * 0.16));
+    float topErode = 0.4 + 0.6 * smoothstep(0.5, 1.0, h);
+    float erode = pow(1.0 - cells, 2.0) * CLOUD_DETAIL_STR * detail * topErode
+                  * (1.0 - farFade * 0.9);   // quiet the wisp shimmer at distance
+
+    return clamp(cells * vert - erode, 0.0, 1.0);
+}
+
+// --- March clouds: ray-march through the cloud slab --------------------------
+// Returns cloud color, coverage, and distance for compositing.
+bool marchClouds(vec3 ro, vec3 rd, out vec3 col, out float cov, out float distT) {
+    col = vec3(0.0);
+    cov = 0.0;
+    float t0, t1;
+    if (!cloudSlabHit(ro, rd, t0, t1)) return false;
+    float travel = t1 - t0;
+    if (travel < 0.5) return false;
+
+    float stepL = travel / float(CLOUD_STEPS);
+    float ji = hash12(vec2(gl_GlobalInvocationID.xy));  // jitter to reduce banding
+    float transp = 1.0;
+    float prevD = 0.0;
+    vec3 sun = normalize(u_SunDir);
+    float sunCos = dot(rd, sun);
+
+    // Dual-lobe HG phase (ray-dependent only → computed once)
+    float fwd  = cloudHG(sunCos,  CLOUD_HG_FWD);
+    float back = cloudHG(sunCos, -CLOUD_HG_BACK);
+    float phase = mix(fwd, back, CLOUD_HG_MIX);
+
+    // Sun color: warm at low sun, white-gold at noon
+    float lowSunWarm = 1.0 - smoothstep(0.04, 0.48, sun.y);
+    vec3 sunWarm = mix(vec3(1.0, 0.96, 0.86), vec3(1.0, 0.62, 0.34), lowSunWarm);
+
+    // Storm tinting: grey-blue, harder look in rain
+    vec3 stormTint = mix(vec3(1.0), vec3(0.62, 0.65, 0.71), u_RainFactor * 0.75);
+
+    for (int i = 0; i < CLOUD_STEPS; i++) {
+        float tt = t0 + stepL * (float(i) + 0.5 + (ji - 0.5) * 0.9);
+        vec3 p = ro + rd * tt;
+        float farFade = smoothstep(CLOUD_DETAIL_FAR0, CLOUD_DETAIL_FAR1, tt);
+        float d = cloudDensityAt(p, farFade);
+
+        // Analytic Beer-Lambert slice transmittance
+        float sliceA = CLOUD_OPTICAL * d * stepL;
+        float stepT = exp(-sliceA);
+        float inset = 1.0 - stepT;
+
+        // "One-sample light march": sun transmission estimated from own density
+        float sunT = exp(-CLOUD_ABSORB * d);
+
+        // Powder effect: translucent rims brighten (gray extinction → white)
+        float powder = 1.0 - exp(-CLOUD_POWDER_K * sliceA);
+
+        // Gradient lighting: bright where density drops toward the viewer →
+        // volumetric front-face sheen without any light marching.
+        float grad = max(prevD - d, 0.0);
+
+        // Daylight energy: 0 at night → 1 mid-day. Clouds must NOT self-ignite
+        // after sunset, so everything sun-derived is scaled by it and the
+        // ambient floor collapses to a faint moon-lit value.
+        float sunE = smoothstep(-0.04, 0.28, sun.y);
+        float ambient = mix(CLOUD_NIGHT_FLOOR, CLOUD_AMBIENT_FLOOR, sunE);
+
+        float lit = ambient
+                  + sunE * (1.0 - CLOUD_AMBIENT_FLOOR) * phase
+                    * (CLOUD_SUN_SHADE + (1.0 - CLOUD_SUN_SHADE) * sunT)
+                    * (1.0 + grad * CLOUD_GRADIENT_STR);
+
+        // Silver-lining rim boost toward the sun
+        lit += sunE * powder * CLOUD_POWDER_BOOST * phase * sunT;
+        lit = clamp(lit, 0.0, 2.0);
+
+        // Tint: warm sun by day, cool moon-blue by night
+        float dayQuota = smoothstep(0.0, 0.32, sun.y);
+        vec3 cloudTint = mix(vec3(0.09, 0.13, 0.24), sunWarm, dayQuota);
+        col += cloudTint * (lit * stormTint) * inset * transp;
+        transp *= stepT;
+        prevD = d;
+
+        if (transp < 0.008) break;
+    }
+
+    cov = 1.0 - transp;
+    distT = t1;
+    return cov > 0.001;
+}
+
+// --- Cloud shadow on terrain (used by voxelr_light in 08-shading) ------------
+// Cheap 2D cover probe projected along the sun ray; shares the exact same
+// base field as the marched density, so ground shadows track the clouds.
+float cloudShadowAt(vec3 pos, vec3 sun) {
+    if (!CLOUDS_ENABLED) return 0.0;
+    if (sun.y < 0.02) return 0.0;
+    // Project to cloud layer midpoint
+    float t = (CLOUD_BASE + CLOUD_THICKNESS * CLOUD_SHADOW_HEIGHT - pos.y) / sun.y;
+    if (t <= 0.0 || t > CLOUD_TERRAIN_SHADOW_RANGE) return 0.0;
+    float cov = cloudCoverage(pos.xz + sun.xz * t, 0.0);
+    // Near-vertical sun casts a proportionally denser shadow column
+    cov *= clamp(0.6 + sun.y, 0.0, 1.0);
+    return clamp(cov * CLOUD_TERRAIN_SHADOW_STR, 0.0, 0.8);
+}

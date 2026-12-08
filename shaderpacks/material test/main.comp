@@ -1,0 +1,165 @@
+// ============================================================================
+// material test — PBR API demo pack (reflection + recursion + transparency)
+//
+// The core march exposes per-block material DATA only:
+//
+//     SurfaceParams voxelr_material(uint blockId)   // refl, gloss, metal, tint, transparency
+//
+// and two policy-free utilities:
+//
+//     bool  voxelr_bounce_hit(pos, outNormal, reflDir, bias, maxDist, out RayHit hit)
+//     float voxelr_fresnel(cosTheta, f0)
+//
+// The core applies NONE of it. This pack is the other half: it owns all the
+// policy. Everything below the defines is the author's choice — change any
+// number and the look/cost changes with it. Nothing here is forced by the core.
+//
+//   MAX_BOUNCES     0 = no reflection, 1 = single bounce, N = recursive.
+//                   Each extra bounce is one more full voxelr_trace, so cost
+//                   scales with it (a 5090 can afford 3-4; integrated GPUs 1).
+//   BOUNCE_BIAS     how far to lift each bounce origin along the outward normal.
+//                   Too small -> self-hit; too big -> misses thin geometry.
+//   BOUNCE_MAX_DIST 0 = use the fog distance (u_FogFar); else a fixed reach per
+//                   bounce, in world units (short = cheap local reflections).
+//   BOUNCE_EPS      stop early once a bounce's reflectivity is below this. This
+//                   is what makes recursion converge instead of running to N.
+//   BOUNCE_FRESNEL  1 = Schlick Fresnel energy falloff (physically darker at
+//                   head-on angles, bright at grazing); 0 = flat refl*refl.
+//   MAT_DEBUG       0 = normal shading.
+//                   1 = paint raw table (red=refl, green=gloss, blue=metal).
+//                       Black = data isn't reaching GLSL.
+//                   2 = bounce-count heatmap (black=0 bounces, blue=1,
+//                       green=2, yellow=3, red=4+). This shows recursion
+//                       DIRECTLY, instead of inferring it from the shading.
+//
+// Per-bounce energy is NOT a new table field: it falls out of refl + Fresnel
+// (metals also carry their tint). That's why recursion doesn't blow up.
+//
+// Transparency (SurfaceParams.transparency) is exposed as DATA here but this
+// demo does not composite it: the core march stops at the first opaque hit, so
+// a pack cannot cheaply see THROUGH a solid cube (it would self-hit). Making
+// that real is a core march-through change, deliberately not in the API tier.
+// ============================================================================
+#define MAT_DEBUG       0
+
+#define MAX_BOUNCES     2
+#define BOUNCE_BIAS     0.05
+#define BOUNCE_MAX_DIST 0.0
+#define BOUNCE_EPS      0.01
+#define BOUNCE_FRESNEL  1
+#define REFLECT_PLAYER  1        // 1 = the local player figure appears in reflections
+
+#define VOXELR_PROVIDES_voxelr_main
+
+vec4 voxelr_main(vec3 ro, vec3 rd,
+                 out float outClipDepth, out float outMaskHit, out float outMaskSurf) {
+    RayHit hit;
+    voxelr_trace(ro, rd, u_FogFar, hit);
+
+    outClipDepth = hit.clipDepth;
+    outMaskHit   = hit.maskHit;
+    outMaskSurf  = hit.maskSurf;
+
+    float alpha = (hit.hit || hit.waterAlpha >= 0.0) ? 1.0 : 0.0;
+    vec3  col   = hit.color;
+    int   bounces = 0;   // MAT_DEBUG 2 only: how many reflections actually traced
+
+#if MAT_DEBUG == 1
+    // Raw material data view. No shading on purpose.
+    if (hit.hit && hit.kind == 0u) {
+        SurfaceParams m = voxelr_material(hit.blockId);
+        col = vec3(m.refl, m.gloss, m.metal);
+    }
+#else
+    // Author-owned recursive reflection. `path` is the energy still travelling
+    // along the reflection chain; each surface contributes its shade scaled by
+    // that energy, then the energy is multiplied by the surface's reflectivity.
+    if (hit.hit && hit.kind == 0u) {
+        float maxDist = (BOUNCE_MAX_DIST > 0.0) ? BOUNCE_MAX_DIST : u_FogFar;
+
+        vec3  p    = hit.pos;
+        vec3  n    = normalize(hit.normal);
+        vec3  d    = normalize(hit.rayDir);
+        uint  id   = hit.blockId;
+        vec3  path = vec3(1.0);
+
+        for (int b = 0; b < MAX_BOUNCES; b++) {
+            SurfaceParams m  = voxelr_material(id);
+            float f0 = (m.metal > 0.5)
+                ? dot(m.tint, vec3(0.2126, 0.7152, 0.0722))   // metals: tint is F0
+                : 0.04;                                       // dielectrics: ~4%
+
+            float cosT = clamp(dot(-d, n), 0.0, 1.0);
+#if BOUNCE_FRESNEL
+            float F = voxelr_fresnel(cosT, f0);
+#else
+            float F = 1.0;
+#endif
+            float k = clamp(m.refl * F, 0.0, 1.0);
+            if (k < BOUNCE_EPS) break;      // energy exhausted -> stop recursing
+            bounces++;
+
+            path *= k;
+            vec3 tint = (m.metal > 0.5) ? m.tint : vec3(1.0);
+            vec3 dir  = reflect(d, n);
+
+            RayHit h2;
+            voxelr_bounce_hit(p, n, dir, BOUNCE_BIAS, maxDist, h2);
+
+#if REFLECT_PLAYER
+            // The core never traces the player automatically — the pack must
+            // ask. Trace the proxy along the SAME reflection ray and take the
+            // nearer of (player, block). The figure ends the chain (it isn't a
+            // reflector). Reading u_PlayerBoxCount inside playerTrace is what
+            // tells the host to keep the model baked.
+            PlayerHit ph;
+            bool playerInFront = playerTrace(p, dir, maxDist, ph)
+                && (!h2.hit || ph.t < h2.t);
+            if (playerInFront) {
+                // Items use the block atlas (ph.uv is an atlas rect); the
+                // figure and cape use the skin/cape textures.
+                vec3 pcol;
+                if ((ph.flags & PFLAG_ITEM) != 0u) {
+                    pcol = texture(u_Atlas, ph.uv).rgb;
+                } else if ((ph.flags & PFLAG_CAPE) != 0u) {
+                    pcol = playerCapeSample(ph);
+                } else {
+                    pcol = playerSkinSample(ph);
+                }
+                pcol *= max(readLight(ivec3(floor(ph.pos))), vec3(0.12));
+                col += path * tint * pcol;
+                break;
+            }
+#endif
+
+            if (!h2.hit) {
+                // Ray escaped to the sky: last contribution, nothing behind it.
+                col += path * tint * voxelr_sky(dir, h2);
+                break;
+            }
+
+            col += path * tint * h2.color;  // the surface seen on this bounce
+
+            // Continue the chain from the new surface (deeper bounces).
+            p  = h2.pos;
+            n  = normalize(h2.normal);
+            d  = dir;
+            id = h2.blockId;
+        }
+    }
+#endif
+
+#if MAT_DEBUG == 2
+    // Bounce-count heatmap: paints how many reflection rays this pixel traced.
+    //   black = 0 (matte/sky), blue = 1, green = 2, yellow = 3, red = 4+.
+    // Use it to SEE recursion happen: a gold-in-gold view should show green
+    // where the second bounce fires, black where the surface is matte.
+    if      (bounces <= 0) col = vec3(0.0);
+    else if (bounces == 1) col = vec3(0.0, 0.2, 1.0);
+    else if (bounces == 2) col = vec3(0.0, 1.0, 0.2);
+    else if (bounces == 3) col = vec3(1.0, 1.0, 0.0);
+    else                   col = vec3(1.0, 0.0, 0.0);
+#endif
+
+    return vec4(sanitize(col), alpha);
+}

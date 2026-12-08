@@ -1,0 +1,160 @@
+// ============================================================================
+// rt lighting test — pass 'vol'  (reduced resolution, selfFeedback)
+//
+// Marches the primary ray through the procedural medium and accumulates
+// in-scattered light (Beer-Lambert):
+//
+//   * SUN / MOON in-scatter — one cutout-aware shadow ray per step toward
+//     whichever of sun/moon is up, so shafts fall through leaf holes, doorways
+//     and windows exactly where the march says.
+//   * AMBIENT haze — a small isotropic sky term so the air is visible even
+//     outside a direct shaft (VM_VOL_AMBIENT). This is what makes the light
+//     "read" in open shade instead of only at the sun's edge.
+//   * BLOCK-LIGHT glow — the traced emitter list is integrated per step, so a
+//     lantern fills the dust around it with a warm, distance-falloff halo.
+//
+// Output is vec4(scatteredRadiance, transmittance); 'vmcomp' composites it and
+// depth-aware upscales it.
+// ============================================================================
+uniform sampler2D u_MainDepth;   // full-res march clip depth (unit 14)
+// u_PassColor_gi (accumulated indirect + block light from the 'gi' pre pass) is
+// already declared in main.comp, which is part of this pass's prelude. It runs
+// before this post pass, so it is readable; scattering a fraction of it into the
+// medium is what fills a room's air with the light that bounced off its walls.
+
+vec4 voxelr_pass(ivec2 pixel, vec3 rayDir, inout RayHit hit) {
+    ivec2 psz = imageSize(u_PassColor);
+    ivec2 msz = textureSize(u_MainDepth, 0);
+    vec2  uv  = (vec2(pixel) + 0.5) / vec2(psz);
+
+    vec3 ro = u_CameraPos;
+    vec3 rd = rayDir;
+
+    // Distance to the opaque surface from the full-res march depth.
+    ivec2 mtex = ivec2(clamp(uv * vec2(msz), vec2(0.0), vec2(msz) - 1.0));
+    float d     = texelFetch(u_MainDepth, mtex, 0).r;
+    vec2  ndc   = (vec2(mtex) + 0.5) / vec2(msz) * 2.0 - 1.0;
+    float tScene = VM_MAX_DIST;
+    if (d < 0.999999) {
+        vec4 wh = u_InverseViewProjection * vec4(ndc, d * 2.0 - 1.0, 1.0);
+        tScene = length(wh.xyz / max(wh.w, 1e-6) - ro);
+    }
+
+    float tEnd = min(tScene, VM_MAX_DIST);
+    float t0   = min(VM_NEAR, tEnd);
+    float span = max(tEnd - t0, 0.0);
+
+    vec3  S = vec3(0.0);   // accumulated in-scattering (pre-multiplied)
+    float T = 1.0;         // transmittance
+
+    // Sun during the day, moon at night.
+    vec3 lightDir = u_SunDir;
+    vec3 lightCol = vm_sunRadiance();
+    if (dot(lightCol, lightCol) < 1e-6) {
+        lightDir = u_MoonDir;
+        lightCol = vm_moonRadiance();
+    }
+    bool lightUp = dot(lightCol, lightCol) > 1e-6;
+
+    // Indirect fill: the accumulated bounced light (sun AND block) behind this
+    // pixel, scattered into the medium. Constant along the ray, scaled by the
+    // medium's opacity (1 - T) inside the loop below.
+#if defined(VOXELR_PASS_gi)
+    vec3 volIndirect = vm_sampleBilinear(u_PassColor_gi, uv).rgb * VM_VOL_GI;
+#else
+    vec3 volIndirect = vec3(0.0);
+#endif
+
+    // Ambient haze is evaluated per step below (so it can be occlusion-aware).
+
+    if (span > 0.0) {
+        float dt    = span / float(VM_STEPS);
+        float phase = vm_hg(dot(rd, lightDir), VM_PHASE_G) * VM_PHASE;
+        float jit   = 0.0;
+#if VM_JITTER
+        jit = fract(vm_ign(pixel) + vm_frameOffset());
+#endif
+
+        for (int i = 0; i < VM_STEPS; i++) {
+            float t = t0 + dt * (float(i) + jit);
+            vec3  x = ro + rd * t;
+
+            float dens = vm_density(x);
+            if (dens <= 0.0) continue;
+
+            float step = dens * dt;
+
+            // --- directional in-scatter (sun or moon), one shadow ray ---
+#if VM_VOL_DEBUG != 2
+            if (lightUp) {
+                // Walks through glass, so a pane tints the shaft its color.
+                vec3 vis = vm_transmit(x, lightDir, VM_SHADOW_DIST);
+                // Single scatter: the forward HG lobe (the visible beam).
+                S += T * lightCol * phase * vis * step;
+                // Isotropic + MULTIPLE scatter. VM_VOL_ISOTROPIC is the soft glow
+                // around the beam; VM_VOL_MULTI adds the energy of the 2nd+ scatter
+                // orders, which grows as the beam is extinguished (a thicker medium
+                // scatters more), so a shaft fills the room instead of being a
+                // hard-edged spotlight.
+                float amb = VM_VOL_ISOTROPIC + VM_VOL_MULTI * (1.0 - T);
+                S += T * lightCol * vis * (amb * 0.0795775) * step;
+            }
+#endif
+
+            // --- ambient haze (isotropic sky in-scatter) ---
+#if VM_VOL_DEBUG == 0
+    #if VM_VOL_AMBIENT_FIELD
+            // Occlusion-aware: sealed interiors have no sky light, so their air
+            // stays dark regardless of time of day.
+            vec3 ambCol = vm_skyOnlyLight(ivec3(floor(x))) * VM_VOL_AMBIENT;
+    #else
+            vec3 ambCol = u_SkyLightColor * VM_VOL_AMBIENT;
+    #endif
+            S += T * ambCol * step;
+
+            // --- indirect in-scatter (multi-bounce fill) ---
+            // The 'gi' pass already holds the indirect light of the surface behind
+            // this pixel (bounced sun + bounced block light). Scattering a fraction
+            // of it into the medium is what lets a room brighten from one sun shaft.
+            S += T * volIndirect * step;
+#endif
+
+            // --- block-light glow (traced emitter list) ---
+#if VM_BLOCKLIGHT_ON && VM_VOL_DEBUG != 1
+    #if VM_VOL_GLOW_SHADOW
+            S += T * vm_glowOccluded(x, VM_VOL_GLOW_MAX) * (VM_BLOCKLIGHT * step);
+    #else
+            S += T * vm_tracedGlow(x) * (VM_BLOCKLIGHT * step);
+    #endif
+#endif
+
+            T *= exp(-step * VM_EXTINCTION);
+            if (T < 0.02) break;
+        }
+    }
+
+    vec4 cur = vec4(min(S, vec3(VM_VOL_FIREFLY)), T);
+
+#if VM_TEMPORAL
+    // Accumulate only on real surfaces (not sky, which reprojects to the far
+    // plane and would trail), and reject history at a disocclusion by checking
+    // that the reprojected transmittance still matches this frame's.
+    if (d < 0.999999) {
+        vec3 wpos = ro + rd * min(tScene, VM_MAX_DIST);
+        vec4 hClip = u_PrevViewProjection * vec4(wpos, 1.0);
+        if (hClip.w > 1e-6) {
+            vec2 prevUv = (hClip.xy / hClip.w) * 0.5 + 0.5;
+            if (prevUv.x > 0.0 && prevUv.x < 1.0 && prevUv.y > 0.0 && prevUv.y < 1.0) {
+                vec4 hist = vm_sampleBilinear(u_PassSelf, prevUv);
+                bool has   = hist.a + dot(hist.rgb, vec3(1.0)) > 1e-4;
+                bool close = abs(hist.a - cur.a) < 0.35;   // transmittance must match
+                if (has && close) {
+                    cur = mix(hist, cur, VM_BLEND);
+                }
+            }
+        }
+    }
+#endif
+
+    return cur;
+}

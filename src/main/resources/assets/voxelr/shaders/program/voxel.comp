@@ -1,0 +1,2715 @@
+// ============================================================================
+// VoxelR voxel.comp — CORE march (Phase 0 stripped base)
+//
+// Design summary:
+//   Single-ray GPU voxel march (DDA + shape/triangle intersect) writes two
+//   images per pixel: u_ColorOutput (rgba8), u_DepthOutput (r32f clip depth).
+//   Every path writes every image.
+//
+//   Vanilla-style flat shading: albedo * voxel light (sky/block). No diurnal
+//   sun/moon terms, no reflections, no procedural sky, no
+//   player proxy, no Vulkan prepass — all hardcoded experiments removed. The
+//   per-block material table is exposed as DATA only (voxelr_material); the
+//   core applies no material effect itself. The
+//   water mask is written unconditionally and is the seam later shader passes
+//   (shader packs) will read.
+//
+//   SSBO layout, bindings and helper functions (lookupChunk, readBlockId,
+//   readLight/smooth, hitTriangle, shape intersect) are preserved so the Java
+//   host stays wire-compatible.
+// ============================================================================
+
+#version 460 core
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// ===========================================================================
+// PACK HEADER IS SPLICED HERE BY THE LOADER (Phase 2): pack file header body
+// (globals, uniforms, #define VOXELR_PROVIDES_* / VOXELR_<TIER>_ switches) can
+// reference nothing below and is compiled before the guarded defaults.
+// vvv PACK_HEADER_SPLICE vvv
+// ===========================================================================
+
+layout(rgba8, binding = 0) uniform image2D u_ColorOutput;
+layout(r32f,  binding = 1) uniform image2D u_DepthOutput;
+// The DLSS motion image and the Ray Reconstruction G-buffer below are written
+// ONLY by the host main() (which is NOT part of pass programs). A pass program
+// gets its own output images injected instead, so these five are compiled out of
+// pass programs (VOXELR_PASS_PROGRAM) — otherwise the program would declare
+// 7 host + 3 pass = 10 image uniforms and exceed GL_MAX_IMAGE_UNITS (8) with
+// "error C7624". u_ColorOutput/u_DepthOutput stay: a pack hook compiled into the
+// pass prelude (e.g. voxelr_main) may reference them (imageSize/…).
+#ifndef VOXELR_PASS_PROGRAM
+// DLSS motion vectors (binding 2): per-pixel screen-space motion in pixels,
+// current frame -> previous frame. Written by the core march; only bound when
+// the DLSS backend is active (other paths leave it untouched).
+layout(rg16f, binding = 2) uniform image2D u_MotionOutput;
+
+// DLSS Ray Reconstruction G-buffer (bindings 3-6). Only bound when RR is
+// active; every store is guarded by u_WriteGBuffer so the SR/legacy paths never
+// touch unbound image units. Layout matches the Radiance/MCVR RR contract:
+// diffuse + specular albedo (LDR, display-referred), world normal in xyz with
+// roughness in .w, and a linear view-space depth (positive world units).
+// NOTE: NVIDIA reports GL_MAX_IMAGE_UNITS = 8, so image bindings MUST be 0-7.
+layout(rgba8,   binding = 3) uniform image2D u_DiffuseOutput;
+layout(rgba8,   binding = 4) uniform image2D u_SpecularOutput;
+layout(rgba16f, binding = 5) uniform image2D u_NormalRoughOutput;
+layout(r32f,    binding = 6) uniform image2D u_LinearDepthOutput;
+#endif
+
+
+uniform mat4 u_ViewProjection;
+uniform mat4 u_InverseViewProjection;
+// Previous frame's view-projection (same convention as u_ViewProjection),
+// used to reproject the current hit point for DLSS motion vectors.
+uniform mat4 u_PrevViewProjection;
+// Clip -> previous-clip matrix, built once per frame on the CPU as
+// prevVP * inverse(VP) (the reference dxvk-remix/MCVR formulation). Applying
+// ONE matrix to the clip position is numerically stable; the old per-pixel
+// prevVP * unproject(VP, ndc) round-trip lost precision at world scale and
+// left a jitter-dependent sub-pixel residual (the static smear/shake).
+uniform mat4 u_ClipToPrevClip;
+// World->view matrix for DLSS Ray Reconstruction's linear view-space depth.
+uniform mat4 u_ViewMatrix;
+// Non-zero only when the DLSS path is active AND u_MotionOutput is bound.
+// Guards the motion-vector image store so the legacy path never writes to an
+// unbound image unit.
+uniform int u_WriteMotion;
+// Non-zero only when Ray Reconstruction is active AND the G-buffer images
+// (bindings 5-8) are bound. Guards every G-buffer store.
+uniform int u_WriteGBuffer;
+uniform mat4 u_InverseDirProjection;
+// Sub-pixel temporal jitter in output pixels (DLSS). Zero unless a
+// reconstruction backend is active; shifts each ray by that many pixels.
+uniform vec2 u_Jitter;
+// DLSS motion-vector axis signs. Normally (1,1); lets the MV convention be
+// flipped live to isolate reprojection-sign issues (see DlssSubsystem F4/B keys).
+uniform vec2 u_MvSign;
+// Alpha-path isolator (U). When non-zero the trace reports alpha = 1 for every
+// pixel regardless of hit/sky, so DLSS sees an opaque image and no lagging
+// transparent edge can accumulate. Core-only; packs that provide voxelr_main
+// ignore it.
+uniform int u_ForceOpaqueAlpha;
+// PALETTE_BLOCKS is spliced by the host to 1 when node slots use the packed
+// 2084 B layout and 0 for the legacy 8192 B layout. The stride and the
+// packed/raw decode must agree with SSBOManager.slotBytes() or reads go wrong.
+#ifndef PALETTE_BLOCKS
+#define PALETTE_BLOCKS 0
+#endif
+
+uniform vec3 u_CameraPos;
+uniform sampler2D u_Atlas;
+// Negative texture LOD bias applied to the block atlas while DLSS is active
+// (Programming Guide §3.5): the gradient magnitude is scaled by 2^bias so the
+// textureGrad mip selection matches display resolution instead of the lower
+// internal render resolution. Zero on the legacy / native path.
+uniform float u_AtlasLodBias;
+uniform uint u_MaxSlots;
+uniform uint u_TintBase;   // first uint of the baked biome-tint region
+uniform uint u_TintN;      // side of the chunk-column tint table
+uniform float u_FogFar;
+uniform float u_FogNear;
+uniform uint  u_HideFog;
+// Vanilla fog parity (FogData from CameraRenderState). u_FogColor comes from
+// the dimension's fog_color (weather/darkness applied) and is premultiplied by
+// its alpha at blend time, exactly like vanilla's apply_fog().
+uniform vec4  u_FogColor;
+uniform float u_FogEnvStart;    // FogData.environmentalStart  (atmospheric haze)
+uniform float u_FogEnvEnd;      // FogData.environmentalEnd
+uniform float u_FogRenderStart; // distance falloff, scaled to VoxelR's render distance
+uniform float u_FogRenderEnd;
+// Grass-block side overlay sprite UV rect (u0,u1,v0,v1). Vanilla draws the
+// grass block sides as two layers: untinted dirt plus this tinted fringe.
+// All-zero means the resource pack has no overlay layer.
+uniform vec4  u_GrassOverlay;
+uniform uint  u_SmoothLighting;
+// Block-state id of the still-water block; used to reproduce its sprite/tint
+// when the march synthesizes a water surface over a waterlogged plant cell.
+uniform uint  u_WaterBlockId;
+uniform float u_AmbientLight;
+uniform float u_DimAmbient;
+uniform float u_SkyFactor;
+uniform float u_BlockFactor;
+uniform float u_BrightnessFactor;
+uniform vec3 u_SkyLightColor;
+uniform vec3 u_AmbientColor;
+// F8 shade-component decomposition (VOXELR_PERF_DIAG) was pure profiling debug
+// and has been removed. Fold every `shadeOff(n)` test to a compile-time false so
+// all its branches drop out of the kernel.
+#define shadeOff(n) false
+uniform ivec3 u_SpatialOrigin;
+uniform ivec3 u_SpatialSize;
+
+layout(std430, binding = 0) readonly buffer VoxelData0 { uint vd0[]; };
+layout(std430, binding = 2) readonly buffer VoxelData1 { uint vd1[]; };
+layout(std430, binding = 10) readonly buffer VoxelData2  { uint vd2[]; };
+layout(std430, binding = 11) readonly buffer VoxelData3  { uint vd3[]; };
+layout(std430, binding = 12) readonly buffer VoxelData4  { uint vd4[]; };
+layout(std430, binding = 13) readonly buffer VoxelData5  { uint vd5[]; };
+layout(std430, binding = 14) readonly buffer VoxelData6  { uint vd6[]; };
+layout(std430, binding = 15) readonly buffer VoxelData7  { uint vd7[]; };
+layout(std430, binding = 3) readonly buffer SpatialIndex { uint spatialIdx[]; };
+layout(std430, binding = 4) readonly buffer AtlasUV { vec4 atlasUVs[]; };
+layout(std430, binding = 5) readonly buffer TintType { uint tintType[]; };
+layout(std430, binding = 6) readonly buffer ChunkColors { uint chunkColors[]; };
+layout(std430, binding = 7) readonly buffer ShapeOffsets { int shapeOffsets[]; };
+layout(std430, binding = 8) readonly buffer ShapeData { float shapeData[]; };
+layout(std430, binding = 9) readonly buffer OccupancyMasks { uint occupancyMasks[]; };
+// Player proxy (API), read-only via a buffer texture on unit 12: costs zero
+// SSBO bindings (the driver caps bindable storage buffers at 16) and lives in
+// its own buffer, so the world-loader's heightmap realloc can never wipe it.
+// Element layout: playerCubes[i] = element i (slot 0 = (cubeCount,minY,maxY,0);
+// cube i header at [1+9i] + 8 corner vec4s), playerUvRects[i] = element 577+i.
+layout(binding = 12) uniform samplerBuffer playerProxy;
+layout(std430, binding = 16) coherent buffer ProfCounters {
+    uint profWaterSteps; uint profWaterRays; uint profShades; uint profUpdates;
+    uint profHmReads; uint profMacroReads; uint profBlockReads;
+    // Stride-suppression diagnostics (see the canceledStrides field docs).
+    uint profAscentRays; uint profCanceledStrides; uint profNonFiniteRays;
+    // One-shot F4 step-histogram region. Declared in BOTH variants (they share
+    // this SSBO), written only under #ifdef VOXELR_PROFILE.
+    uint pRays; uint pSteps; uint pBlockTests;
+    uint pHits; uint pMisses; uint pStepsHit; uint pStepsMiss;
+    uint pExtraSteps; uint pWarps;
+    uint pHist[11];
+    // ---- F4 spin forensics (@120, 29 uints) ---------------------------------
+    // rd is normalized (main: rayDir = normalize(worldNear)), so |rd_i| <= 1 and
+    // tDelta_i = 1/|rd_i| >= 1.0. Every stride therefore advances t by AT LEAST
+    // 1.0, so a healthy ray must reach t = maxDist within ~maxDist steps. A ray
+    // that instead exhausts maxSteps has provably stopped advancing: it burns the
+    // whole budget AND falls through to report a miss (drawn as sky). That single
+    // failure explains both the missing distant terrain and the FPS cliff.
+    //
+    // Exit reason, one counter per way out of the march loop. Every ray lands in
+    // exactly one; xHit + xMaxDist + xYBound + xBudget + xNonFinite == pRays.
+    uint xHit;          // returned an opaque surface
+    uint xMaxDist;      // broke on `t > maxDist` (the healthy long-ray exit)
+    uint xYBound;       // broke on the cell.y band (above ceiling / below -64)
+    uint xBudget;       // exhausted maxSteps without reaching maxDist = SPIN
+    uint xNonFinite;    // ended on NaN/Inf t
+    // Stalled-stride detector: iterations where t advanced < 0.5 since the
+    // previous iteration. Must be 0 for every healthy ray. Nonzero is the direct
+    // measurement of "t stopped advancing".
+    uint stallIters;    // total stalled iterations across all rays
+    uint stallRays;     // rays with >= 1 stalled iteration
+    // For the budget-exhausted (spin) population only:
+    uint spSteps;       // sum of steps
+    uint spTSum;        // sum of final t, x16 fixed point
+    uint spMaxTSum;     // sum of maxDist, x16 fixed point
+    uint spMaxStepsSum; // sum of the budget those rays were granted
+    uint spDescend;     // rd.y < 0
+    uint spAscend;      // rd.y > 0
+    uint spFlat;        // |rd.y| < 0.01
+    uint spOutRegion;   // ended with cell outside the spatial index in x/z
+    uint spEmptySlot;   // ended on an EMPTY_KEY chunk slot (nothing to hit)
+    uint spHmMissing;   // ended where the heightmap entry was 0xFFFFFFFF
+    uint spCanceled;    // canceled strides inside spin rays
+    uint spStallIters;  // stalled iterations inside spin rays
+    uint spThin;        // ray never left mostly-empty air (block tests < 10% steps)
+    uint spTbin[8];     // spin rays binned by final t / maxDist (8 equal buckets)
+uint nudgeIneffective; // jumps whose nudge failed to advance t (pre-fix: all of them past t=2048)
+    // ---- Per-skip-tier effectiveness (@236, VOXELR_PROFILE only) -------------
+    // One slot per skip tier, same index order as VoxelRenderer.TIER_* tables:
+    //   0 macro256  1 macro64  2 fine16  3 fineWater  4 chunkEmpty  5 water  6 submask
+    // attempts = iterations where the tier's eligibility test was TRUE.
+    // fires    = iterations where the tier's jump was actually taken.
+    // savedX16 = sum over that tier's fires of (t_after - t_before), block x16.
+    // A tier's net iteration saving ~= savedX16/16 - fires (a jump of d blocks
+    // replaces d one-block steps with a single iteration).
+    uint tierAttempts[7];
+    uint tierFires[7];
+    uint tierSavedX16[7];
+    uint heightmap[];        // @320
+};
+
+// Data-only light-source list (API). The host uploads the nearest emissive
+// blocks around the camera every frame as an RGBA32F buffer texture on unit 19.
+// Entry i is TWO texels:
+//   texelFetch(buf_LightSources, i*2)     = (x, y, z, radius)
+//   texelFetch(buf_LightSources, i*2 + 1) = (r, g, b, intensity)
+// u_LightCount is the number of valid entries. The core never shades with this
+// list; a pack may trace real light/shadow from it (see voxelr_lightSource).
+uniform samplerBuffer buf_LightSources;
+uniform int u_LightCount;
+
+// Player-proxy API (opt-in). The host bakes/uploads the model ONLY when the
+// active program actually references these uniforms — i.e. a pack calls the
+// player API. Otherwise every one of them is an inactive uniform / dead code,
+// the host detects that and never touches the model per frame.
+uniform sampler2D buf_PlayerSkin;   // real local-player skin (unit 8)
+uniform sampler2D buf_PlayerCape;   // real cape (unit 11)
+uniform int      u_PlayerHasSkin;   // 1 when a skin texture is bound
+uniform int      u_PlayerHasCape;   // 1 when a cape texture is bound
+uniform int      u_PlayerBoxCount;  // figure cube count (0 = none baked)
+uniform vec2     u_PlayerBoxBoundsY;// figure world minY/maxY (0/0 when none)
+uniform vec3     u_PlayerSkin;      // fallback skin color (host)
+uniform vec3     u_PlayerShirt;     // fallback shirt/cape color (host)
+uniform vec3     u_PlayerPos;       // player feet world position (host)
+uniform int      u_PlayerSlim;      // 1 = slim (Alex) arms, 0 = wide (Steve)
+uniform int      u_PlayerSkinLegacy;// 1 = legacy 64x32 skin layout, 0 = 64x64
+
+uniform usamplerBuffer buf_skyLight;
+uniform usamplerBuffer buf_blockLight;
+uniform usamplerBuffer buf_lightInfo;
+
+// Per-block PBR material table — the API's data surface. A buffer texture on
+// unit 6 built by BlockMaterialTable: TWO RGBA32F texels per block id —
+//   [blockId*2]   = (id, refl, gloss, metal)
+//   [blockId*2+1] = (tint.r, tint.g, tint.b, 0)
+// Always declared: packs read it through voxelr_material(). The core march
+// itself never calls that hook, so the default path pays nothing for it. This
+// is DATA only — the core ships no material effect; packs decide what to do.
+layout(binding = 6) uniform samplerBuffer buf_Materials;
+
+const uint EMPTY_KEY       = 0xFFFFFFFFu;
+// Vanilla CardinalLighting.DEFAULT, indexed by VoxelR's face convention
+// (FACE_DIRS = WEST, EAST, DOWN, UP, NORTH, SOUTH; readFaceLight/faceNormalVec
+// use the same order). Vanilla has north==south==0.8 and west==east==0.6, so
+// only the axis matters: X-faces 0.6, up 1.0 / down 0.5, Z-faces 0.8.
+const float FACE_SHADE[6] = float[6](0.6, 0.6, 1.0, 0.5, 0.8, 0.8);
+
+// ---------------------------------------------------------------------------
+// PLAYER PROXY (callable API) — see SHADER_API_DOC.md.
+// A pack calls playerTrace / playerProbe exactly like it calls voxelr_trace:
+// it gets the local player's model (figure + held items + cape) back as cubes,
+// decides visibility itself from part/flags, and decides what to do with the
+// data (reflection, AO, glass, whatever). NOTHING here runs automatically —
+// the default pack never calls it, so the block compiles to dead code and the
+// host never bakes the model per frame for packs that don't use it.
+// Part ids: 0 head, 1 body, 2 right arm, 3 left arm, 4 right leg, 5 left leg,
+// 12 right-hand item, 13 left-hand item, 14 cape.
+// ---------------------------------------------------------------------------
+const uint PLAYER_MAX_CUBES = 64u;
+const uint PFLAG_OUTER      = 1u;  // hat/jacket/sleeves/pants overlay
+const uint PFLAG_ITEM       = 2u;  // held item cube
+const uint PFLAG_CAPE       = 4u;  // cape cube
+
+struct PlayerHit {
+    bool  hit;         // ray crossed the player model
+    float t;           // distance along the ray to the hit
+    vec3  pos;         // world hit position
+    vec3  normal;      // world normal (cube face axis)
+    vec3  lp;          // cube-local hit (0..1 per axis)
+    vec2  uv;          // hit mapped into the cube's UV rect (skin/cape/atlas)
+    uint  part;        // part id (see above)
+    uint  flags;       // PFLAG_* bitfield
+    uint  cube;        // cube index into playerCubes / playerUvRects
+    uint  face;        // body-part face 0..5 (+x,-x,+y,-y,+z,-z; skin-atlas order)
+    vec2  fuv;         // face-local u/v in 0..1 (vanilla skin atlas orientation)
+};
+
+// Ray-vs-player-model trace. Pure query: nearest cube crossing within maxDist,
+// no color / light / behavior. Reading u_PlayerBoxCount here is what marks the
+// API as in-use, which is how the host decides to keep the model baked.
+bool playerTrace(vec3 ro, vec3 rd, float maxDist, out PlayerHit ph) {
+    ph.hit = false;
+    ph.t = 1e9;
+    ph.pos = ro;
+    ph.normal = vec3(0.0);
+    ph.lp = vec3(0.0);
+    ph.uv = vec2(0.0);
+    ph.part = 0u;
+    ph.flags = 0u;
+    ph.cube = 0u;
+    ph.face = 0u;
+    ph.fuv = vec2(0.0);
+
+    int hostCount = u_PlayerBoxCount;
+    if (hostCount <= 0) hostCount = int(texelFetch(playerProxy, 0).x + 0.5); // uniform fallback
+    if (hostCount <= 0) return ph.hit;
+    uint count = min(min(uint(texelFetch(playerProxy, 0).x + 0.5), uint(max(hostCount, 0))), PLAYER_MAX_CUBES);
+    if (count == 0u) return ph.hit;
+
+    float best = maxDist;
+    for (uint c = 0u; c < count; c++) {
+        vec3 c0 = texelFetch(playerProxy, int(2u + 9u * c + 0u)).xyz;
+        vec3 ex = texelFetch(playerProxy, int(2u + 9u * c + 1u)).xyz - c0;
+        vec3 ey = texelFetch(playerProxy, int(2u + 9u * c + 2u)).xyz - c0;
+        vec3 ez = texelFetch(playerProxy, int(2u + 9u * c + 4u)).xyz - c0;
+        float lx = dot(ex, ex), ly = dot(ey, ey), lz = dot(ez, ez);
+        if (lx <= 1e-12 || ly <= 1e-12 || lz <= 1e-12) continue;
+
+        // Transform the ray into box-local space (orthogonal rigid axes).
+        vec3 p = vec3(dot(ro - c0, ex) / lx, dot(ro - c0, ey) / ly, dot(ro - c0, ez) / lz);
+        vec3 d = vec3(dot(rd, ex) / lx, dot(rd, ey) / ly, dot(rd, ez) / lz);
+
+        float tEnter = -1e30, tExit = 1e30;
+        bool ok = true;
+        for (int a = 0; a < 3; a++) {
+            float oa = p[a], da = d[a];
+            if (abs(da) < 1e-9) {
+                if (oa < 0.0 || oa > 1.0) { ok = false; break; }
+                continue;
+            }
+            float t1 = -oa / da;
+            float t2 = (1.0 - oa) / da;
+            if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
+            tEnter = max(tEnter, t1);
+            tExit  = min(tExit, t2);
+            if (tEnter > tExit) { ok = false; break; }
+        }
+        if (!ok || tEnter >= 1e9 || tEnter > best) continue;
+        float t = max(tEnter, 0.0);
+        vec3 lp = p + d * t;
+        vec3 near0 = lp;
+        vec3 near1 = vec3(1.0) - lp;
+        vec3 nn = min(near0, near1);
+        int axis = (nn.x < nn.y && nn.x < nn.z) ? 0 : ((nn.y < nn.z) ? 1 : 2);
+        vec3 worldN = axis == 0 ? ex : (axis == 1 ? ey : ez);
+        if (near0[axis] >= near1[axis]) worldN = -worldN;
+
+        vec4 hdr = texelFetch(playerProxy, int(1u + 9u * c));
+        vec4 rect = texelFetch(playerProxy, int(577u + c));
+
+        // Skin-atlas face index (matching vanilla Cube texOffs):
+        // f=0 +x, 1 -x, 2 +y, 3 -y, 4 +z, 5 -z. Inside the OBB test the hit
+        // face is whichever axis the entry plane belongs to (axis 0/1/2) and
+        // whether we're nearer the 0-side or the 1-side of that axis.
+        uint face;
+        if (axis == 0)      face = (near0.x >= near1.x) ? 0u : 1u;
+        else if (axis == 1) face = (near0.y >= near1.y) ? 2u : 3u;
+        else                face = (near0.z >= near1.z) ? 4u : 5u;
+
+        // Face-local UV in the vanilla skin atlas orientation (reference's
+        // cornerUV convention; v0 = top of the region = model +y before the
+        // -1,-1,1 flip, so +y here reads as the chin for the head).
+        vec2 fuv;
+        if (face == 0u)      fuv = vec2(lp.z, lp.y);          // +x: u=z,  v=y
+        else if (face == 1u) fuv = vec2(1.0 - lp.z, lp.y);    // -x: u=1-z,v=y
+        else if (face == 2u) fuv = vec2(lp.x, 1.0 - lp.z);    // +y/-y:u=x,v=1-z
+        else if (face == 3u) fuv = vec2(lp.x, 1.0 - lp.z);
+        else if (face == 4u) fuv = vec2(1.0 - lp.x, lp.y);    // +z: u=1-x,v=y
+        else                 fuv = vec2(lp.x, lp.y);          // -z: u=x,  v=y
+
+        vec2 luv;
+        if (axis == 0) { luv = vec2(lp.z, lp.y); }
+        else if (axis == 1) { luv = vec2(lp.x, lp.z); }
+        else { luv = vec2(lp.x, lp.y); }
+
+        best = t;
+        ph.hit = true;
+        ph.t = t;
+        ph.pos = ro + rd * t;
+        ph.normal = normalize(worldN);
+        ph.lp = lp;
+        ph.uv = mix(rect.xy, rect.zw, clamp(luv, 0.0, 1.0));
+        ph.part = uint(hdr.x + 0.5);
+        ph.flags = uint(hdr.y + 0.5);
+        ph.cube = c;
+        ph.face = face;
+        ph.fuv = fuv;
+    }
+    return ph.hit;
+}
+
+// One-line convenience that mirrors voxelr_trace: returns the PlayerHit struct.
+PlayerHit playerProbe(vec3 ro, vec3 rd, float maxDist) {
+    PlayerHit ph;
+    playerTrace(ro, rd, maxDist, ph);
+    return ph;
+}
+
+// Nearest-texel fetch inside an atlas rect: raw blocky vanilla skin pixels,
+// independent of the texture's filter/mipmap settings (no bilinear softening).
+vec4 skinTexel(sampler2D tex, vec4 rect, vec2 fuv, vec2 texSize) {
+    vec2 uv = vec2(mix(rect.x, rect.z, fuv.x), mix(rect.y, rect.w, fuv.y));
+    ivec2 st = ivec2(min(floor(clamp(uv, 0.0, 1.0) * texSize), texSize - 1.0));
+    return texelFetch(tex, st, 0);
+}
+
+// Per-face skin atlas regions (u0,v0,u1,v1; v0 = top of the region) matching
+// vanilla Cube texOffs exactly (64x64 modern; 'leg' = 64x32 legacy layout).
+// Face order: f=0 +x (EAST), f=1 -x (WEST), f=2 +y (UP), f=3 -y (DOWN),
+// f=4 +z (SOUTH), f=5 -z (NORTH). The player model is flipped by the
+// renderer's -1,-1,1 scale, so +y here is the chin and -z is the face.
+vec4 skinRegionRect(int part, int f, bool leg) {
+    bool slim = u_PlayerSlim != 0;
+    if (part == 0) { // head, texOffs(0,0) 8x8x8
+        if (f == 0) return leg ? vec4(0.25, 0.25, 0.375, 0.5)   : vec4(0.25, 0.125, 0.375, 0.25);
+        if (f == 1) return leg ? vec4(0.0,  0.25, 0.125, 0.5)   : vec4(0.0,  0.125, 0.125, 0.25);
+        if (f == 2) return leg ? vec4(0.25, 0.0,  0.375, 0.25)  : vec4(0.25, 0.0,   0.375, 0.125);
+        if (f == 3) return leg ? vec4(0.125, 0.0, 0.25, 0.25)   : vec4(0.125, 0.0,  0.25,  0.125);
+        if (f == 4) return leg ? vec4(0.375, 0.25, 0.5, 0.5)    : vec4(0.375, 0.125, 0.5,  0.25);
+        return         leg ? vec4(0.125, 0.25, 0.25, 0.5)       : vec4(0.125, 0.125, 0.25, 0.25);
+    }
+    if (part == 1) { // torso, texOffs(16,16) 8x12x4
+        if (f == 0) return leg ? vec4(0.4375, 0.3125, 0.5, 0.5)   : vec4(0.4375, 0.3125, 0.5, 0.5);
+        if (f == 1) return leg ? vec4(0.25,  0.3125, 0.3125, 0.5) : vec4(0.25,  0.3125, 0.3125, 0.5);
+        if (f == 2) return leg ? vec4(0.4375, 0.25, 0.5625, 0.3125) : vec4(0.4375, 0.25, 0.5625, 0.3125);
+        if (f == 3) return leg ? vec4(0.3125, 0.25, 0.4375, 0.3125) : vec4(0.3125, 0.25, 0.4375, 0.3125);
+        if (f == 4) return leg ? vec4(0.5, 0.3125, 0.625, 0.5)    : vec4(0.5, 0.3125, 0.625, 0.5);
+        return         leg ? vec4(0.3125, 0.3125, 0.4375, 0.5)    : vec4(0.3125, 0.3125, 0.4375, 0.5);
+    }
+    if (part == 2 || part == 3) { // arms; wide (steve) vs slim (alex)
+        if (!slim) {
+            if (part == 2) { // right arm, texOffs(40,16) 4x12x4
+                if (f == 0) return vec4(0.75, 0.3125, 0.8125, 0.5);
+                if (f == 1) return vec4(0.625, 0.3125, 0.6875, 0.5);
+                if (f == 2) return vec4(0.75, 0.25, 0.8125, 0.3125);
+                if (f == 3) return vec4(0.6875, 0.25, 0.75, 0.3125);
+                if (f == 4) return vec4(0.8125, 0.3125, 0.875, 0.5);
+                return         vec4(0.6875, 0.3125, 0.75, 0.5);
+            }
+            // left arm, texOffs(32,48) 4x12x4
+            if (f == 0) return vec4(0.625, 0.8125, 0.6875, 1.0);
+            if (f == 1) return vec4(0.5, 0.8125, 0.5625, 1.0);
+            if (f == 2) return vec4(0.625, 0.75, 0.6875, 0.8125);
+            if (f == 3) return vec4(0.5625, 0.75, 0.625, 0.8125);
+            if (f == 4) return vec4(0.6875, 0.8125, 0.75, 1.0);
+            return         vec4(0.5625, 0.8125, 0.625, 1.0);
+        }
+        if (part == 2) { // slim right arm, texOffs(40,16) 3x12x4
+            if (f == 0) return vec4(0.734375, 0.3125, 0.796875, 0.5);
+            if (f == 1) return vec4(0.625, 0.3125, 0.6875, 0.5);
+            if (f == 2) return vec4(0.734375, 0.25, 0.78125, 0.3125);
+            if (f == 3) return vec4(0.6875, 0.25, 0.734375, 0.3125);
+            if (f == 4) return vec4(0.796875, 0.3125, 0.84375, 0.5);
+            return         vec4(0.6875, 0.3125, 0.734375, 0.5);
+        }
+        // slim left arm, texOffs(32,48) 3x12x4
+        if (f == 0) return vec4(0.609375, 0.8125, 0.671875, 1.0);
+        if (f == 1) return vec4(0.5, 0.8125, 0.5625, 1.0);
+        if (f == 2) return vec4(0.609375, 0.75, 0.65625, 0.8125);
+        if (f == 3) return vec4(0.5625, 0.75, 0.609375, 0.8125);
+        if (f == 4) return vec4(0.671875, 0.8125, 0.71875, 1.0);
+        return         vec4(0.5625, 0.8125, 0.609375, 1.0);
+    }
+    // legs; right texOffs(0,16) 4x12x4, left texOffs(16,48) 4x12x4
+    if (part == 4) { // right leg, texOffs(0,16) 4x12x4
+        if (f == 0) return vec4(0.125, 0.3125, 0.1875, 0.5);
+        if (f == 1) return vec4(0.0, 0.3125, 0.0625, 0.5);
+        if (f == 2) return vec4(0.125, 0.25, 0.1875, 0.3125);
+        if (f == 3) return vec4(0.0625, 0.25, 0.125, 0.3125);
+        if (f == 4) return vec4(0.1875, 0.3125, 0.25, 0.5);
+        return         vec4(0.0625, 0.3125, 0.125, 0.5);
+    }
+    // left leg, texOffs(16,48) 4x12x4
+    if (f == 0) return vec4(0.375, 0.8125, 0.4375, 1.0);
+    if (f == 1) return vec4(0.25, 0.8125, 0.3125, 1.0);
+    if (f == 2) return vec4(0.375, 0.75, 0.4375, 0.8125);
+    if (f == 3) return vec4(0.3125, 0.75, 0.375, 0.8125);
+    if (f == 4) return vec4(0.4375, 0.8125, 0.5, 1.0);
+    return         vec4(0.3125, 0.8125, 0.375, 1.0);
+}
+
+// Layer-2 (jacket/hat/sleeves/pants) atlas regions: same faces as the base
+// layer, shifted per vanilla PlayerModel texOffs: hat (32,0), jacket (16,32),
+// right sleeve (40,32), left sleeve (48,48), right pants (0,32), left pants
+// (0,48) — all relative one-block translations of the base rects.
+vec4 skinOverlayRect(int part, int f, bool leg) {
+    vec4 R = skinRegionRect(part, f, leg);
+    if (part == 0) return R + vec4(0.5, 0.0, 0.5, 0.0);
+    if (part == 1) return R + vec4(0.0, 0.25, 0.0, 0.25);
+    if (part == 2) return R + vec4(0.0, 0.25, 0.0, 0.25);
+    if (part == 3) return R + vec4(0.25, 0.0, 0.25, 0.0);
+    if (part == 4) return R + vec4(0.0, 0.25, 0.0, 0.25);
+    return R + vec4(-0.25, 0.0, -0.25, 0.0);
+}
+
+// Real skin sample: exact per-face atlas fetch. Nearest texel = crisp blocky
+// vanilla skin pixels. Smoothness of motion comes from the CPU-side Figrient
+// pose bake (partial-tick lerped position/rotation), NOT from texel softening
+// — bilinear here only smears the blocky atlas. Held items / cape paint their
+// sprite rect via ph.uv.
+vec3 playerSkinSample(PlayerHit ph) {
+    if (ph.part >= 12u) {
+        return (u_PlayerHasSkin != 0)
+            ? texture(buf_PlayerSkin, ph.uv).rgb
+            : ((ph.flags & PFLAG_CAPE) != 0u ? u_PlayerShirt : u_PlayerSkin);
+    }
+    if (u_PlayerHasSkin == 0) {
+        return ((ph.flags & PFLAG_OUTER) != 0u) ? u_PlayerShirt : u_PlayerSkin;
+    }
+    bool leg = u_PlayerSkinLegacy != 0;
+    vec2 texSize = leg ? vec2(64.0, 32.0) : vec2(64.0, 64.0);
+    int part = int(ph.part);
+    int face = int(ph.face);
+    vec2 fuv = clamp(ph.fuv, 0.0, 1.0);
+    vec4 baseC = skinTexel(buf_PlayerSkin, skinRegionRect(part, face, leg), fuv, texSize);
+    // Blank-atlas guard: transparent/unpainted texels (e.g. foot-sole pixels)
+    // would read as hollow gaps on the underside of the figure. Fill them with
+    // the opaque fallback tone so the shape stays solid.
+    if (baseC.a < 0.05) {
+        baseC.rgb = (part == 0) ? u_PlayerSkin : u_PlayerShirt;
+    }
+    vec4 overC = skinTexel(buf_PlayerSkin, skinOverlayRect(part, face, leg), fuv, texSize);
+    // Outer layer (hat/jacket/sleeves/pants): unconditionally alpha-blend the
+    // overlay atlas region on every body-part hit, exactly like the reference
+    // renderer. Vanilla draws the overlay as a second slightly larger cube, but
+    // in this reflection it is safer to shade it purely from the skin atlas —
+    // the overlay region is transparent wherever nothing is painted, so the mix
+    // falls back to the base skin. This must NOT depend on a per-cube flag: all
+    // body cubes carry the base faces, and gating on PFLAG_OUTER made the outer
+    // layer invisible.
+    return mix(baseC.rgb, overC.rgb, clamp(overC.a, 0.0, 1.0));
+}
+
+// Real cape sample for a cape hit (u_PlayerShirt when none / not loaded).
+vec3 playerCapeSample(PlayerHit ph) {
+    return (u_PlayerHasCape != 0) ? texture(buf_PlayerCape, ph.uv).rgb : u_PlayerShirt;
+}
+
+// ---------------------------------------------------------------------------
+// VOXELR API v1 — public surface (contract in SHADER_API_DOC.md).
+// Packs override hooks via  #define VOXELR_PROVIDES_<hook>  + their own body;
+// the guard around the core default keeps exactly one definition per unit.
+// The default pack leaves all VOXELR_PROVIDES_* / VOXELR_<TIER>_ defines off,
+// so this block compiles to the Phase-0 march with no extra cost.
+// ---------------------------------------------------------------------------
+
+struct RayHit {
+    bool  hit;          // an opaque hit was found
+    float t;            // distance to the opaque hit (world units; 0 if none)
+    vec3  pos;          // world-space opaque hit position
+    vec3  normal;       // world normal at hit (voxel/AABB face axis; +Y placeholder for perfect crosses in v1)
+    uint  blockId;      // runtime block id (>0) of the hit block; 0 = none
+    uint  face;         // hit face 0..5 in the core's atlas-face convention (voxel/AABB); 0 for crosses
+    vec3  light;        // vanilla voxel light color at the hit (pre-tint, pre-fog)
+    vec3  baseColor;    // unlit albedo: atlas * FACE_SHADE * tint
+    uint  kind;         // 0 = voxel, 1 = AABB shape, 2 = triangle/cross shape, 3 = water surface crossed
+    float waterSurfY;   // highest water surface world-Y the ray crossed (-1e6 if none)
+    vec3  rayDir;       // ray direction that produced this hit
+    vec3  rayOrigin;    // ray origin that produced this hit
+
+    // Default-march display machinery. The default hooks fill these so the
+    // 3-image output contract "just works"; packs overriding voxelr_trace or
+    // voxelr_main own them (see spec rules).
+    vec3  color;        // final display color after water blend / sky
+    float clipDepth;    // clip depth to write (1.0 = no depth)
+    float waterAlpha;   // water-column blend weight; < 0 ⇒ no water seen
+    vec3  waterColor;   // tinted water-surface color
+    float maskHit;      // 1.0 if any water cell was seen
+    float maskSurf;     // highest water surface Y seen
+#ifdef VOXELR_PROFILE
+    uint  marchSteps;      // DDA loop iterations (VOXELR_PROFILE only)
+    uint  marchBlockTests; // iterations that read a block id (VOXELR_PROFILE only)
+    uint  waterSteps;      // iterations while inside a water column (VOXELR_PROFILE only)
+    uint  waterRays;       // 1 if the ray saw water (VOXELR_PROFILE only)
+    uint  shades;          // surfaces shaded: water surface + opaque hit (VOXELR_PROFILE only)
+    uint  macro2SkyJumps;  // 64-block (4x4-chunk) sky strides taken (VOXELR_PROFILE only)
+    uint  macroSkyJumps;   // macro-cell sky strides taken (VOXELR_PROFILE only)
+    uint  fineWaterJumps;  // 16-block m2 water strides taken (VOXELR_PROFILE only)
+    uint  waterBlockSteps; // iterations that actually tested a water block (VOXELR_PROFILE only)
+    // Diagnostic for the jumping path. canceledStrides counts iterations where a
+    // tier's height test PASSED but its Y clamp still forced tJump <= t, so the
+    // stride was computed and thrown away and the ray fell back to 1-block
+    // stepping. ascendRays is the population that bug hit. After the fix both
+    // should stay near zero; a nonzero canceledStrides is a suppressed stride.
+    uint  ascendRays;
+    uint  canceledStrides;
+    // Rays that ended the march on a non-finite t (NaN or Inf). Before the
+    // tDelta divisor clamp these were the jitter/FPS-cliff rays; they must be
+    // 0 now. A nonzero value means a NaN is still being produced somewhere.
+    uint  nonFiniteRays;
+    // --- F4 spin forensics (VOXELR_PROFILE only) ------------------------------
+    // Copied out of MarchResult by the default voxelr_trace body, then reduced in
+    // voxelr_main. A pack that overrides voxelr_trace leaves these at 0 and the
+    // F4 spin section reports nothing, which is the correct signal that the
+    // default march was not measured.
+    uint  exitReason;    // 1=hit 2=maxDist 3=yBound 4=budget-exhausted 5=non-finite
+    uint  stallIters;    // iterations where t advanced < 0.5
+    uint  spinSteps;     // steps, spin rays only
+    uint  spinT;         // final t, x16 fixed point
+    uint  spinMaxT;      // maxDist, x16 fixed point
+    uint  spinMaxSteps;  // budget that ray was granted
+    uint  spinOutRegion; // ended outside the spatial index in x/z
+    uint  spinEmptySlot; // ended on an EMPTY_KEY chunk slot
+    uint  spinHmMissing; // ended where the heightmap entry was 0xFFFFFFFF
+    uint  spinThin;      // block tests < 10% of steps
+    uint  nudgeIneffective; // jumps whose +1e-4 nudge did not move t (t >= 2048)
+    // --- Per-skip-tier effectiveness (VOXELR_PROFILE only) --------------------
+    // See the ProfCounters block for the index order and semantics.
+    uint  tierAttempts[7];
+    uint  tierFires[7];
+    uint  tierSavedX16[7];
+#endif
+};
+
+struct SurfaceParams {
+    float refl;          // reflectivity 0..1 (0 = matte)
+    float gloss;         // specular sharpness 0..1 (1 = mirror, 0 = broad sheen)
+    float metal;         // metallic 0..1 (metal tints its reflection with `tint`)
+    vec3  tint;          // material colour (tints reflections when metal > 0.5)
+    // Transparency: fraction of light that passes THROUGH (0 = opaque,
+    // 1 = fully transmissive). Pure data — the core march does not consume it;
+    // a pack decides how to composite what is behind (see SHADER_API_DOC.md).
+    float transparency;
+};
+
+// ===========================================================================
+// Ray-type flag for TRANSLUCENT blocks.
+//
+// The core march's cutout test normally drops a hit whose sampled texel alpha
+// is < 0.5 (so alpha-mapped plants/leaves punch through). TRANSLUCENT blocks
+// (glass, stained glass, panes, ice) store fractional/zero alpha across most of
+// a face — e.g. vanilla glass is 191/256 texels alpha 0 and stained glass is
+// 191/256 texels alpha ~0.4 — so with the plain cutout test a shadow/GI ray
+// registers ONLY the opaque border texels. It "sees" a glass OUTLINE (a tinted
+// outline shadow) and passes the rest of the pane untinted and unoccluded (no
+// GI contribution). That is the "coloured outline shadow but the light itself
+// gets no tint" artefact.
+//
+// A pack that walks THROUGH transmissive blocks (see voxelr_cutout) sets this
+// true around its SECONDARY (shadow/GI/volume) traces, so those panes register
+// as hits and the walk can tint/attenuate them. The PRIMARY ray leaves it
+// false, so glass still renders see-through instead of as a solid panel. The
+// core default cutout ignores this flag entirely, so non-transmissive blocks
+// and every non-pack render are byte-for-byte unchanged.
+bool voxelr_penetrating = false;
+
+// Unconditional hook prototypes (the API contract signatures). These let any
+// later code — the guarded defaults OR a pack's spliced hooks — reference a
+// hook before its definition. Without them a pack overriding voxelr_sky would
+// break the default voxelr_trace (which calls voxelr_sky but whose default is
+// #ifndef-skipped, so the pack body, spliced AFTER the defaults, is the only
+// definition). A pack's override must match the prototype signature exactly.
+vec3  voxelr_sky(vec3 rd, RayHit hit);
+SurfaceParams voxelr_material(uint blockId);
+bool  voxelr_cutout(uint blockId, float alpha);
+vec3  voxelr_light(uint blockId, uint face, vec3 pos);
+vec3  voxelr_volume(vec3 ro, vec3 rd, float maxDist, RayHit hit);
+bool  voxelr_player(vec3 ro, vec3 rd, inout RayHit hit);
+void  voxelr_trace(vec3 ro, vec3 rd, float maxDist, out RayHit hit);
+vec4  voxelr_main(vec3 ro, vec3 rd,
+                  out float outClipDepth, out float outMaskHit, out float outMaskSurf);
+
+// Tier feature switches. The loader bakes these from a pack manifest (Phase 2).
+// The core implements NO effects: the material table above is plain DATA, and
+// packs implement reflections / volumetrics / SSR themselves with voxelr_trace()
+// and voxelr_material(). These names are reserved so packs can feature-test:
+//   VOXELR_ONE_BOUNCE, VOXELR_RECURSIVE (multi-bounce reflections),
+//   VOXELR_VOLUMETRIC, VOXELR_SELFSHADE, VOXELR_WATER_SSR,
+//   VOXELR_PBR (retained for compatibility; the material API is always compiled
+//   in and costs nothing until a pack calls it).
+// The recursion depth/distance themselves are NOT defines the core reads — a
+// pack chooses them in its own GLSL (e.g. #define MAX_BOUNCES N) and drives the
+// loop with voxelr_bounce_hit() / voxelr_fresnel() below.
+
+// ---------------------------------------------------------------------------
+// Sanitize helpers — never NaN / inf / negative in the final image
+// ---------------------------------------------------------------------------
+float sanitize(float x) {
+    if (isnan(x) || isinf(x)) return 0.0;
+    return max(x, 0.0);
+}
+vec2 sanitize(vec2 v) {
+    if (any(isnan(v)) || any(isinf(v))) return vec2(0.0);
+    return max(v, vec2(0.0));
+}
+vec3 sanitize(vec3 c) {
+    if (any(isnan(c)) || any(isinf(c))) return vec3(0.0);
+    return max(c, vec3(0.0));
+}
+vec4 sanitize(vec4 c) {
+    if (any(isnan(c)) || any(isinf(c))) return vec4(0.0);
+    return max(c, vec4(0.0));
+}
+
+// ---------------------------------------------------------------------------
+// Legacy helpers preserved exactly (SSBO decode + light readback).
+// ---------------------------------------------------------------------------
+
+// Reads one uint from whichever of the 8 voxel buffers owns `base`. The 8-way
+// chain is the price of splitting the slot space across 8 SSBOs; it is
+// identical in the packed and legacy layouts.
+uint readVoxelWord(uint pairIdx, uint base) {
+    if (pairIdx == 0u)      return vd0[base];
+    else if (pairIdx == 1u) return vd1[base];
+    else if (pairIdx == 2u) return vd2[base];
+    else if (pairIdx == 3u) return vd3[base];
+    else if (pairIdx == 4u) return vd4[base];
+    else if (pairIdx == 5u) return vd5[base];
+    else if (pairIdx == 6u) return vd6[base];
+    else if (pairIdx == 7u) return vd7[base];
+    return 0u;
+}
+
+uint readBlockId(uint slot, uint i) {
+    uint pairIdx  = slot / u_MaxSlots;
+    uint slotInPair = slot % u_MaxSlots;
+
+#if PALETTE_BLOCKS
+    // Slot layout (2084 B = 521 uints), self-describing via its header:
+    //   uint 0            palette count 1..16, or 0 = raw spill node
+    //   uints 1..8        16 x uint16 palette entries
+    //   uints 9..520      4096 x 4-bit indices, two per uint
+    // A raw node's 8192 B payload starts at byte 4 and spans 4 slots.
+    uint base = slotInPair * 521u;
+    uint hdr = readVoxelWord(pairIdx, base);
+    if (hdr >= 1u && hdr <= 16u) {
+        // index byte for this cell is 36 + (i>>1); 36 is 4-aligned so the
+        // containing uint needs no special case.
+        uint idxByte = 36u + (i >> 1u);
+        uint w = readVoxelWord(pairIdx, base + (idxByte >> 2u));
+        uint pidx = (w >> (((idxByte & 3u) * 8u) + (i & 1u) * 4u)) & 0xFu;
+        uint pw = readVoxelWord(pairIdx, base + 1u + (pidx >> 1u));
+        return (pw >> ((pidx & 1u) * 16u)) & 0xFFFFu;
+    }
+    // Raw spill: header 0, then 16-bit ids straight through.
+    uint rw = readVoxelWord(pairIdx, base + 1u + (i >> 1u));
+    return (i & 1u) == 0u ? (rw & 0xFFFFu) : (rw >> 16u);
+#else
+    uint word = readVoxelWord(pairIdx, slotInPair * 2048u + (i >> 1u));
+    return (i & 1u) == 0u ? (word & 0xFFFFu) : (word >> 16u);
+#endif
+}
+
+bool hitTriangle(vec3 ro, vec3 rd, vec3 v0, vec3 v1, vec3 v2, out float t, out vec2 uv) {
+    vec3 e1 = v1 - v0;
+    vec3 e2 = v2 - v0;
+    vec3 p = cross(rd, e2);
+    float det = dot(e1, p);
+    if (abs(det) < 1e-10) return false;
+    float invDet = 1.0 / det;
+    vec3 s = ro - v0;
+    float u = dot(s, p) * invDet;
+    if (u < 0.0 || u > 1.0) return false;
+    vec3 q = cross(s, e1);
+    float v = dot(rd, q) * invDet;
+    if (v < 0.0 || u + v > 1.0) return false;
+    t = dot(e2, q) * invDet;
+    uv = vec2(u, v);
+    return t > 0.0;
+}
+
+void lookupChunk(ivec3 chunkId, out uint slot, out uint maskLo, out uint maskHi, out bool isWater) {
+    int cx = chunkId.x; int cy = chunkId.y; int cz = chunkId.z;
+    uint cyBits = uint(cy) & 0x3Fu;
+    if (cyBits >= 20u && cyBits <= 59u) { slot = EMPTY_KEY; isWater = false; return; }
+    int dx = cx - u_SpatialOrigin.x;
+    int dz = cz - u_SpatialOrigin.y;
+    int dy = cy - u_SpatialOrigin.z;
+    if (dx < 0 || dx >= u_SpatialSize.x || dz < 0 || dz >= u_SpatialSize.y || dy < 0 || dy >= u_SpatialSize.z) {
+        slot = EMPTY_KEY; isWater = false; return;
+    }
+    uint idx = uint((dx * u_SpatialSize.y + dz) * u_SpatialSize.z + dy);
+    uint rawSlot = spatialIdx[idx];
+    // Bit 31 is reserved (no Java producer sets it today); exposed so shader
+    // packs can branch on water chunks without an extra lookup.
+    isWater = (rawSlot & 0x80000000u) != 0u;
+    slot = (rawSlot == 0xFFFFFFFFu) ? EMPTY_KEY : (rawSlot & 0x7FFFFFFFu);
+    if (slot != EMPTY_KEY) {
+        uint base = slot * 2u;
+        maskLo = occupancyMasks[base];
+        maskHi = occupancyMasks[base + 1u];
+    } else {
+        maskLo = 0u; maskHi = 0u;
+    }
+}
+
+float lightCurve(float v) { return v / (4.0 - 3.0 * v); }
+
+vec3 readLight(ivec3 bp) {
+    ivec3 chunkId = bp >> 4;
+    int cx = chunkId.x; int cy = chunkId.y; int cz = chunkId.z;
+    int dx = cx - u_SpatialOrigin.x;
+    int dz = cz - u_SpatialOrigin.y;
+    int dy = cy - u_SpatialOrigin.z;
+    if (dx < 0 || dx >= u_SpatialSize.x || dz < 0 || dz >= u_SpatialSize.y || dy < 0 || dy >= u_SpatialSize.z)
+        return vec3(1.0);
+
+    uint idx = uint((dx * u_SpatialSize.y + dz) * u_SpatialSize.z + dy);
+    uint word = texelFetch(buf_lightInfo, int(idx)).x;
+
+    uint vIdx = uint(((bp.y & 15) << 8) | ((bp.z & 15) << 4) | (bp.x & 15));
+
+    uint slot = ((word >> 24u) & 0x3Fu) << 16u | ((word >> 8u) & 0xFFFFu);
+    int sky = int(word & 0xFu);
+    int block = int((word >> 4u) & 0xFu);
+    if (slot != 0xFFFFFFu) {
+        uint base = slot * 512u + (vIdx >> 3u);
+        if ((word & 0x80000000u) != 0u) {
+            uint sw = texelFetch(buf_skyLight, int(base)).x;
+            sky = int((sw >> ((vIdx & 7u) * 4u)) & 0xFu);
+        }
+        if ((word & 0x40000000u) != 0u) {
+            uint bw = texelFetch(buf_blockLight, int(base)).x;
+            block = int((bw >> ((vIdx & 7u) * 4u)) & 0xFu);
+        }
+    }
+    float blockB = lightCurve(float(block) / 15.0) * u_BlockFactor;
+    float skyB = lightCurve(float(sky) / 15.0) * u_SkyFactor;
+    vec3 col = vec3(blockB,
+                    blockB * ((blockB * 0.6 + 0.4) * 0.6 + 0.4),
+                    blockB * (blockB * blockB * 0.6 + 0.4));
+    col = mix(col, u_AmbientColor, u_DimAmbient);
+    col += u_SkyLightColor * skyB;
+    col = mix(col, vec3(0.75), 0.04);
+    col = clamp(col, 0.0, 1.0);
+    float maxComp = max(max(col.r, col.g), col.b);
+    if (maxComp > 0.0) {
+        float notG = (1.0 - pow(1.0 - maxComp, 4.0)) / maxComp;
+        col = mix(col, col * notG, u_BrightnessFactor);
+    }
+    col = mix(col, vec3(0.75), 0.04);
+    return col;
+}
+
+// ---------------------------------------------------------------------------
+// Data-only light API helper.
+//
+//   voxelr_lightSource(i, ...) — entry i of the host's per-frame emitter list
+//     (nearest blocks around the camera). False when i is out of range.
+//
+// This does not light anything: the core ships the DATA, packs implement
+// attenuation, shadowing and compositing however they like. Per-block emission
+// is also pack-declared (buffer texture on unit 9, see SHADER_API_DOC.md).
+// ---------------------------------------------------------------------------
+bool voxelr_lightSource(int i, out vec3 pos, out vec3 color,
+                        out float radius, out float intensity) {
+    pos = vec3(0.0);
+    color = vec3(0.0);
+    radius = 0.0;
+    intensity = 0.0;
+    if (i < 0 || i >= u_LightCount) return false;
+    vec4 a = texelFetch(buf_LightSources, i * 2);
+    vec4 b = texelFetch(buf_LightSources, i * 2 + 1);
+    pos = a.xyz;
+    radius = a.w;
+    color = b.rgb;
+    intensity = b.w;
+    return true;
+}
+
+vec3 readFaceLight(ivec3 cell, uint face) {
+    if (face == 0u) return readLight(cell + ivec3(-1, 0, 0));
+    if (face == 1u) return readLight(cell + ivec3( 1, 0, 0));
+    if (face == 2u) return readLight(cell + ivec3( 0,-1, 0));
+    if (face == 3u) return readLight(cell + ivec3( 0, 1, 0));
+    if (face == 4u) return readLight(cell + ivec3( 0, 0,-1));
+    return readLight(cell + ivec3( 0, 0, 1));
+}
+
+vec3 cornerLight(ivec3 cell, ivec3 n, ivec3 t1, ivec3 t2, int s1, int s2, vec3 flatLight) {
+    ivec3 c1 = cell + n + t1 * s1;
+    ivec3 c2 = cell + n + t2 * s2;
+    return max(max(flatLight, readLight(c1)), max(readLight(c2), readLight(c1 + t2 * s2)));
+}
+
+vec3 readFaceLightSmooth(ivec3 cell, uint face, vec3 hitPos) {
+    if (length(hitPos - u_CameraPos) > 24.0) return readFaceLight(cell, face);
+    ivec3 n, t1, t2;
+    if (face == 0u)      { n = ivec3(-1, 0, 0); t1 = ivec3(0, 1, 0); t2 = ivec3(0, 0, 1); }
+    else if (face == 1u) { n = ivec3( 1, 0, 0); t1 = ivec3(0, 1, 0); t2 = ivec3(0, 0, 1); }
+    else if (face == 2u) { n = ivec3(0, -1, 0); t1 = ivec3(1, 0, 0); t2 = ivec3(0, 0, 1); }
+    else if (face == 3u) { n = ivec3(0,  1, 0); t1 = ivec3(1, 0, 0); t2 = ivec3(0, 0, 1); }
+    else if (face == 4u) { n = ivec3(0, 0, -1); t1 = ivec3(1, 0, 0); t2 = ivec3(0, 1, 0); }
+    else                 { n = ivec3(0, 0,  1); t1 = ivec3(1, 0, 0); t2 = ivec3(0, 1, 0); }
+    vec3 flatLight = readFaceLight(cell, face);
+    vec3 fp = fract(hitPos);
+    vec2 uv = vec2(dot(fp, vec3(t1)), dot(fp, vec3(t2)));
+    vec3 l00 = cornerLight(cell, n, t1, t2, -1, -1, flatLight);
+    vec3 l10 = cornerLight(cell, n, t1, t2,  1, -1, flatLight);
+    vec3 l01 = cornerLight(cell, n, t1, t2, -1,  1, flatLight);
+    vec3 l11 = cornerLight(cell, n, t1, t2,  1,  1, flatLight);
+    return mix(mix(l00, l10, uv.x), mix(l01, l11, uv.x), uv.y);
+}
+
+vec3 faceNormalVec(uint face) {
+    if (face == 0u) return vec3(-1, 0, 0);
+    if (face == 1u) return vec3( 1, 0, 0);
+    if (face == 2u) return vec3( 0,-1, 0);
+    if (face == 3u) return vec3( 0, 1, 0);
+    if (face == 4u) return vec3( 0, 0,-1);
+    return vec3(0, 0, 1);
+}
+
+// Vanilla-style flat fog: the sky shows through where the march writes
+// alpha < 0.5, so the fog only matters on solid/shaded pixels.
+vec3 coreFogColor(float ambientLight) {
+    return mix(vec3(0.05, 0.05, 0.15), vec3(0.63, 0.73, 0.92), ambientLight);
+}
+
+// --- Vanilla fog (fog.glsl) -------------------------------------------------
+// fogValue = max(linear(spherical, environmentalStart, environmentalEnd),
+//               linear(cylindrical, renderDistanceStart, renderDistanceEnd))
+// then mix(color, FogColor.rgb, fogValue * FogColor.a).
+// spherical = |worldPos - camera|; cylindrical = max(|delta.xz|, |delta.y|).
+float fogLinear(float d, float start, float end) {
+    if (d <= start) return 0.0;
+    if (d >= end) return 1.0;
+    return (d - start) / max(end - start, 1e-6);
+}
+
+vec3 applyVanillaFog(vec3 col, vec3 worldPos) {
+    vec3 delta = worldPos - u_CameraPos;
+    float spherical = length(delta);
+    float cylindrical = max(length(delta.xz), abs(delta.y));
+    float env = fogLinear(spherical, u_FogEnvStart, u_FogEnvEnd);
+    // No cap: the host stretches u_FogEnvStart/End to VoxelR's own view
+    // distance, so this ramp stays smooth all the way out instead of flattening
+    // into a constant haze sheet. The render-distance term fades the last few
+    // chunks to full fog exactly like vanilla's edge dissolve.
+    float fogValue = max(env, fogLinear(cylindrical, u_FogRenderStart, u_FogRenderEnd));
+    return mix(col, u_FogColor.rgb, clamp(fogValue, 0.0, 1.0) * u_FogColor.a);
+}
+
+// Core surface shade: albedo x voxel light. No diurnal/directional terms.
+vec3 shadeSurface(vec3 vanillaLight, vec3 albedo) {
+    return albedo * vanillaLight;
+}
+
+// --- Atlas mip selection ---------------------------------------------------
+// A compute shader has no rasterizer derivatives, so automatic LOD is never
+// computed here: texture() always samples mip 0. Minified faces (distant
+// ground) and grazing faces (the lake surface seen edge-on) therefore alias
+// into salt-and-pepper speckle, while the vanilla fragment path picks a mip
+// from the screen-space footprint and looks smooth.
+//
+// g_AtlasDdx/g_AtlasDdy are the change in the normalized ray direction per
+// one screen pixel, filled once per invocation in main(). The world-space
+// hit-point delta is (distance * dDir); project that onto the face's two UV
+// axes and scale by the sprite's atlas sub-rect, which is exactly the
+// gradient a fragment shader would have produced. textureGrad then selects
+// the same mip (and lets the sampler's anisotropic filtering do its job).
+vec3 g_AtlasDdx = vec3(0.0);
+vec3 g_AtlasDdy = vec3(0.0);
+
+// Reflect a ray-direction differential back onto the hit face. The hit point
+// P = ro + rd*t with n.P fixed, so dP = t*(drd - rd*(n.drd)/(n.rd)). The
+// second term is what makes a nearly edge-on face (the lake) sweep a huge
+// footprint per pixel: it blows up as |n.rd| -> 0. Clamp the incidence so a
+// ray parallel to the plane cannot produce an infinite gradient.
+vec3 faceDP(vec3 drd, vec3 rd, uint face) {
+    int axis = int(face >> 1);
+    float rdn = rd[axis];
+    float k = (abs(rdn) < 0.02) ? (rdn < 0.0 ? -0.02 : 0.02) : rdn;
+    return drd - rd * (drd[axis] / k);
+}
+
+vec4 sampleAtlasGrad(vec2 atlasUv, vec4 uvRect, uint face, float dist, vec3 rd) {
+    vec3 dPdx = faceDP(g_AtlasDdx, rd, face) * dist;
+    vec3 dPdy = faceDP(g_AtlasDdy, rd, face) * dist;
+    vec2 dwx, dwy;
+    if (face == 0u || face == 1u)      { dwx = dPdx.zy; dwy = dPdy.zy; }
+    else if (face == 2u || face == 3u) { dwx = dPdx.xz; dwy = dPdy.xz; }
+    else                               { dwx = dPdx.xy; dwy = dPdy.xy; }
+    vec2 span = vec2(abs(uvRect.y - uvRect.x), abs(uvRect.z - uvRect.w));
+    // Negative LOD bias for DLSS: textureGrad's mip selection is log2(w * texSize)
+    // along the larger axis, so scaling the gradient by 2^bias shifts the chosen
+    // mip level by exactly `bias`. bias < 0 -> sharper (higher-resolution) mip.
+    float lodScale = exp2(u_AtlasLodBias);
+    return textureGrad(u_Atlas, atlasUv, dwx * span * lodScale, dwy * span * lodScale);
+}
+
+// Thin cutout geometry (cross quads / triangle meshes: flowers, short grass,
+// tall grass, sugar cane, saplings). These are small, high-contrast alpha
+// sprites, and taking the distance mip path makes them read as blurry blobs at
+// range while block faces stay fine. Keep them crisp: always sample mip 0. The
+// bound sampler still applies its magnification filter, and the alpha test
+// below keeps the silhouette.
+vec4 sampleAtlasIso(vec2 atlasUv, vec4 uvRect, float dist) {
+    return textureLod(u_Atlas, atlasUv, 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// Main march entry. Returns the final shaded color, clip depth, and writes
+// water tracking data.
+// ---------------------------------------------------------------------------
+struct MarchResult {
+    vec3  color;
+    float clipDepth;
+    bool  hitSomething;
+    float hitDist;
+    vec3  normal;
+    uint  blockId;
+    uint  face;
+    vec3  light;
+    vec3  baseColor;
+    uint  kind;
+    #ifdef VOXELR_PROFILE
+    uint  steps;        // DDA loop iterations (VOXELR_PROFILE only)
+    uint  blockTests;   // iterations that read a block id (VOXELR_PROFILE only)
+    uint  waterSteps;   // iterations while inside a water column (VOXELR_PROFILE only)
+    uint  waterRays;    // 1 if the ray saw water (VOXELR_PROFILE only)
+    uint  shades;       // surfaces shaded: water surface + opaque hit (VOXELR_PROFILE only)
+    uint  macro2SkyJumps;  // 64-block (4x4-chunk) sky strides taken (VOXELR_PROFILE only)
+    uint  macroSkyJumps;   // macro-cell sky strides taken (VOXELR_PROFILE only)
+    uint  fineWaterJumps;  // 16-block m2 water strides taken (VOXELR_PROFILE only)
+uint waterBlockSteps; // iterations that actually tested a water block (VOXELR_PROFILE only)
+    uint  ascendRays;      // rays with rd.y > 0 (VOXELR_PROFILE only)
+    uint  canceledStrides; // tier height test passed but Y clamp killed the stride (VOXELR_PROFILE only)
+    uint  nonFiniteRays;   // march ended on a NaN/Inf t (VOXELR_PROFILE only)
+    // --- F4 spin forensics (VOXELR_PROFILE only) ------------------------------
+    // Exit reason: exactly one is set on every return path. 1=hit 2=maxDist
+    // 3=yBound 4=budget-exhausted (spin) 5=non-finite.
+    uint  exitReason;
+    uint  stallIters;      // iterations where t advanced < 0.5
+    uint  spinSteps;
+    uint  spinT;           // final t, x16 fixed point
+    uint  spinMaxT;        // maxDist, x16 fixed point
+    uint  spinMaxSteps;    // budget this ray was granted
+    uint  spinOutRegion;   // ended outside the spatial index in x/z
+    uint  spinEmptySlot;   // ended on an EMPTY_KEY chunk slot
+    uint  spinHmMissing;   // ended where the heightmap entry was 0xFFFFFFFF
+    uint  spinThin;        // block tests < 10% of steps (mostly-empty air)
+    uint  nudgeIneffective; // jumps whose +1e-4 nudge did not move t (t >= 2048)
+    // --- Per-skip-tier effectiveness (VOXELR_PROFILE only) --------------------
+    uint  tierAttempts[7];
+    uint  tierFires[7];
+    uint  tierSavedX16[7];
+#endif
+};
+
+// Nudge t just PAST a cell boundary so the next iteration's strict `>` guard
+// accepts a new stride.
+//
+// This MUST scale with t. The jump tiers gate on strict inequalities
+// (`tJump1 > t`), so the only thing keeping a ray moving after it jumps to
+// boundary tb is that tb+1e-4 > tb. In float32 that stops being true at
+// t = 2048 (ulp = 2.44e-4, so 1e-4 rounds away entirely). Because
+// u_FogFar = renderDistance * 16, t=2048 is exactly renderDistance=128 --
+// which is precisely where distant terrain began turning into dots.
+//
+// Past that threshold the just-taken tier is rejected on the very next
+// iteration, the ray falls back to 1-block stepping, and it burns maxSteps
+// while making no forward progress: terrain missed AND the FPS cliff.
+float tNudge(float tb) {
+    return tb + max(1e-4, abs(tb) * 4.0e-6);
+}
+
+// Synthesize the water surface that a waterlogged plant cell (kelp, seagrass,
+// or any water-bearing non-water block) replaced in the voxel data. Without
+// this the top water layer has a hole wherever kelp reaches the surface.
+// Reproduces the normal water branch exactly, using u_WaterBlockId for the
+// sprite/tint, so the synthesized surface is indistinguishable from a real one.
+// ---------------------------------------------------------------------------
+// Baked biome tint helpers.
+//
+// The tint buffer stores, per section slot, 16 4x4-block cells x 4 classes of
+// RGB565. `cell` is the hit voxel in absolute block coords. A packed value of
+// 0 means "not baked yet", so we fall back to the old per-section colours.
+// ---------------------------------------------------------------------------
+vec3 unpack565(uint pk) {
+    return vec3(
+        float((pk >> 11) & 0x1Fu) / 31.0,
+        float((pk >> 5)  & 0x3Fu) / 63.0,
+        float( pk        & 0x1Fu) / 31.0
+    );
+}
+
+// v is an absolute chunk coordinate; n is ALWAYS a power of two (VoxelR sizes
+// the tint table with pow2ceil), so modulo is an exact bit-mask. This is both
+// cheaper than a division and deliberately avoids the driver's integer `%`
+// emulation, which is off-by-one for non-power-of-two divisors (that bug put
+// tint columns in the wrong slot: choppy tint at N=144/224, broken blending at
+// other non-pow2 sizes). Two's-complement `&` gives the correct non-negative
+// remainder for negative v too.
+uint posMod(int v, int n) {
+    return uint(v) & uint(n - 1);
+}
+
+// Per-block tint, stored once per chunk column in a modulo-indexed table.
+// bp is the hit voxel in absolute block coords.
+uint tintPkClass(uint slot, ivec3 bp, uint cls) {
+    int n = int(u_TintN);
+    uint mx = posMod(bp.x >> 4, n);
+    uint mz = posMod(bp.z >> 4, n);
+    uint lx = uint(bp.x & 15);
+    uint lz = uint(bp.z & 15);
+    uint colBase = (mz * u_TintN + mx) * 512u;
+    uint word = chunkColors[u_TintBase + colBase + (lz * 16u + lx) * 2u + (cls >> 1u)];
+    uint pk = (word >> ((cls & 1u) * 16u)) & 0xFFFFu;
+    if (pk == 0u) {
+        // Not uploaded yet: fall back to the per-section colour. The per-section
+        // layout is [0]=foliage, [1]=grass, [2]=water, [3]=dry, identical to the
+        // tint class indices, so it is a straight base + cls.
+        uint base = slot * 4u;
+        pk = chunkColors[base + cls];
+    }
+    return pk;
+}
+
+// Map the tint-type byte (1 grass, 2 foliage, 3 water, 4 dry) to a class and
+// resolve the packed colour, honouring the fixed-tint bit (0x200).
+uint tintPk(uint slot, ivec3 bp, uint tt, uint bi) {
+    if ((tintType[bi] & 0x200u) != 0u) return (tintType[bi] >> 16u) & 0xFFFFu;
+    uint cls = (tt == 1u) ? 1u : (tt == 2u) ? 0u : (tt == 3u) ? 2u : 3u;
+    return tintPkClass(slot, bp, cls);
+}
+
+vec4 synthWaterSurface(vec3 ro, vec3 rd, float t, ivec3 cell, uint lastFace, uint slot) {
+    uint atlasFace = lastFace ^ 1u;
+    vec3 hitPos = ro + rd * t;
+    vec2 atlasUv = vec2(0.5);
+    vec4 uvRect = atlasUVs[u_WaterBlockId * 6u + atlasFace];
+    if (!shadeOff(5)) {
+        vec3 fp = fract(hitPos);
+        vec2 uv;
+        if (lastFace == 0u || lastFace == 1u) uv = vec2(fp.z, fp.y);
+        else if (lastFace == 2u || lastFace == 3u) uv = vec2(fp.x, fp.z);
+        else uv = vec2(fp.x, fp.y);
+        atlasUv = vec2(mix(uvRect.x, uvRect.y, uv.x),
+            (lastFace == 0u || lastFace == 1u || lastFace == 4u || lastFace == 5u)
+            ? mix(uvRect.w, uvRect.z, uv.y)
+            : mix(uvRect.z, uvRect.w, uv.y));
+    }
+#ifndef VOXELR_NOSHADE
+    vec4 texColor = vec4(1.0);
+    if (!shadeOff(1)) texColor = sampleAtlasGrad(atlasUv, uvRect, lastFace, t, rd);
+    vec3 vLight = vec3(1.0);
+    if (!shadeOff(2)) vLight = readLight(cell);
+    vec3 col = texColor.rgb;
+    if (!shadeOff(8)) col *= FACE_SHADE[lastFace];
+    if (!shadeOff(2) && !shadeOff(8)) col = shadeSurface(vLight, col);
+    if (!shadeOff(4)) {
+        uint pk = tintPkClass(slot, cell, 2u);
+        col *= unpack565(pk);
+    }
+#else
+    vec4 texColor = vec4(1.0);
+    vec3 col = vec3(0.6, 0.8, 1.0);
+#endif
+    return vec4(col, max(texColor.a, 0.3));
+}
+
+MarchResult marchRay(vec3 ro, vec3 rd, float maxDist,
+                     inout float hitWater, inout float surfY,
+                     inout vec4 waterCol, inout float waterDepth) {
+    MarchResult mr;
+    mr.color = vec3(0.0);
+    mr.clipDepth = 1.0;
+    mr.hitSomething = false;
+    mr.hitDist = 0.0;
+    mr.normal = vec3(0.0);
+    mr.blockId = 0u;
+    mr.face = 0u;
+    mr.light = vec3(1.0);
+    mr.baseColor = vec3(0.0);
+    mr.kind = 0u;
+#ifdef VOXELR_PROFILE
+    mr.steps = 0u;
+    mr.blockTests = 0u;
+    mr.waterSteps = 0u;
+    mr.waterRays = 0u;
+    mr.shades = 0u;
+    mr.macro2SkyJumps = 0u;
+    mr.macroSkyJumps = 0u;
+    mr.fineWaterJumps = 0u;
+    mr.waterBlockSteps = 0u;
+    mr.canceledStrides = 0u;
+    mr.nonFiniteRays = 0u;
+    mr.ascendRays = rd.y > 0.0 ? 1u : 0u;
+    // 0 = still marching; each exit path overwrites this exactly once.
+    mr.exitReason = 0u;
+    mr.stallIters = 0u;
+    mr.spinSteps = 0u;
+    mr.spinT = 0u;
+    mr.spinMaxT = 0u;      // set after maxSteps is known
+    mr.spinMaxSteps = 0u;
+    mr.spinOutRegion = 0u;
+    mr.spinEmptySlot = 0u;
+    mr.spinHmMissing = 0u;
+    mr.spinThin = 0u;
+    mr.nudgeIneffective = 0u;
+    for (int ti = 0; ti < 7; ti++) {
+        mr.tierAttempts[ti] = 0u;
+        mr.tierFires[ti] = 0u;
+        mr.tierSavedX16[ti] = 0u;
+    }
+#endif
+
+    vec3 pos = ro;
+    ivec3 cell = ivec3(floor(pos));
+    ivec3 step = ivec3(sign(rd));
+    // Per-axis DDA step length. A ray component of exactly 0.0 never crosses a
+    // cell boundary on that axis, so the honest tDelta there is +Inf. Computing
+    // it literally (1.0/0.0) is Inf, which is fine until it meets a 0.0
+    // numerator in the tMax setup below: 0.0 * Inf = NaN, and a NaN tMax makes
+    // every `tMax.x > t` comparison false, so the march never takes a stride,
+    // never satisfies `t > maxDist`, and spins the whole maxSteps budget before
+    // floor(NaN) drops it in a random cell and it reports a miss (drawn as sky).
+    // Those rays are the FPS cliff at high render distance and they shimmer,
+    // because which pixels go NaN shifts with sub-pixel camera motion.
+    //
+    // Clamping the divisor to a tiny positive value keeps the "effectively
+    // infinite" behaviour finite (1e20 is far past any t we care about), so a
+    // parallel ray simply never selects that axis as its stride limit and the
+    // 0 * Inf = NaN case can never arise.
+    vec3 tDelta = abs(1.0 / max(abs(rd), vec3(1e-20)));
+    vec3 tMax;
+    tMax.x = (step.x > 0 ? (float(cell.x) + 1.0 - pos.x) : (pos.x - float(cell.x))) * tDelta.x;
+    tMax.y = (step.y > 0 ? (float(cell.y) + 1.0 - pos.y) : (pos.y - float(cell.y))) * tDelta.y;
+    tMax.z = (step.z > 0 ? (float(cell.z) + 1.0 - pos.z) : (pos.z - float(cell.z))) * tDelta.z;
+
+    float t = 0.0;
+    uint lastFace = 0u;
+
+    // Step-count capping toward the horizon/gnd so far-empty rays end early.
+    // Mirrors the proven good-fps reference hot path: budget = 2 x fog distance,
+    // reduced only by the vertical height the ray still has to travel. No
+    // per-axis region caps (they truncated whole sides at grazing angles).
+    uint maxSteps = uint(max(maxDist * 2.0, 64.0));
+    if (rd.y > 0.0) {
+        float yDist = max(320.0, ro.y + 64.0) - ro.y;
+        if (yDist > 0.0) {
+            uint ySteps = uint(yDist * 1.732 / max(rd.y, 0.0001) + 16.0);
+            if (ySteps < maxSteps) maxSteps = ySteps;
+        }
+    } else if (rd.y < 0.0) {
+        float yDist = ro.y + 64.0;
+        if (yDist > 0.0) {
+            uint ySteps = uint(yDist * 1.732 / max(-rd.y, 0.0001) + 16.0);
+            if (ySteps < maxSteps) maxSteps = ySteps;
+        }
+    }
+
+#ifdef VOXELR_PROFILE
+    // Declared after maxSteps/t exist: the F4 spin forensics compare the budget a
+    // ray was granted against the distance it was allowed to cover.
+    mr.spinMaxSteps = maxSteps;
+    mr.spinMaxT = uint(max(maxDist, 0.0) * 16.0);
+    // Tracks t between iterations to catch a stride that stops advancing.
+    float profPrevT = t;
+#endif
+
+    int curChunkXZ = 0x7FFFFFFF;
+    int curChunkY = 0x7FFFFFFF;
+    uint curSlot = EMPTY_KEY;
+    bool curIsWater = false;
+    uint curMaskLo = 0u, curMaskHi = 0u;
+
+    int cachedHmKey = 0x7FFFFFFF;
+    int cachedHm = 0;
+    int cachedFloor = 0;
+    int cachedMacroKey = 0x7FFFFFFF;
+    int cachedMacro = 0;
+    int cachedMacro2Key = 0x7FFFFFFF;
+    int cachedMacro2 = 0;
+
+#ifdef VOXELR_PROFILE
+    uint steps = 0u;
+    uint blockTests = 0u;
+#endif
+
+    // Heightmap region sizes are uniform across the dispatch; hoist them so the
+    // per-iteration reads are just the region index (and the cache compare).
+    uint fineCount = uint(u_SpatialSize.x * u_SpatialSize.y);
+    // Macro grid is one cell per 16x16 chunks, rounded UP: (size + 15) >> 4.
+    // A floor divide here desyncs from ColumnHeightMap.fill and from
+    // VoxelRenderer.uploadHeightmapToGpu, and the last partial row of chunks
+    // then reads past the grid into the opaque-floor region — a plausible-looking
+    // height, so the sky-jump silently misbehaves instead of failing loudly.
+    int macroSizeX = (u_SpatialSize.x + 15) >> 4;
+    int macroSizeZ = (u_SpatialSize.y + 15) >> 4;
+    uint macroCount = uint(macroSizeX * macroSizeZ);
+    int macro2SizeZ = (u_SpatialSize.y + 3) >> 2;
+
+    for (uint i = maxSteps; i > 0u; i--) {
+#ifdef VOXELR_PROFILE
+        steps++;
+        if (waterCol.w >= 0.0) mr.waterSteps++;
+        // Stalled-stride detector. rd is normalized so tDelta_i = 1/|rd_i| >= 1.0
+        // and every stride must advance t by at least 1.0. Anything under 0.5 means
+        // the DDA stopped making progress while still consuming budget — the direct
+        // signature of the rays that burn maxSteps and then report a miss.
+        if (steps > 1u && (t - profPrevT) < 0.5) mr.stallIters++;
+        profPrevT = t;
+#endif
+        if (t > maxDist) {
+#ifdef VOXELR_PROFILE
+            mr.exitReason = 2u;
+#endif
+            break;
+        }
+        if (cell.y > max(320, int(u_CameraPos.y) + 64) || cell.y < -64) {
+#ifdef VOXELR_PROFILE
+            mr.exitReason = 3u;
+#endif
+            break;
+        }
+
+        int hdx = (cell.x >> 4) - u_SpatialOrigin.x;
+        int hdz = (cell.z >> 4) - u_SpatialOrigin.y;
+        bool hmInRegion = hdx >= 0 && hdx < u_SpatialSize.x && hdz >= 0 && hdz < u_SpatialSize.y;
+
+        // Stride is macroSizeZ (hoisted above), not a recomputed floor divide:
+        // hdx can reach u_SpatialSize.x-1, whose >>4 equals macroSizeX when the
+        // region is not a multiple of 16 chunks — one full row past the grid.
+        int mi = (hdx >> 4) * macroSizeZ + (hdz >> 4);
+        int mTop;
+        if (mi != cachedMacroKey) {
+            cachedMacroKey = mi;
+            uint mRaw = 0xFFFFFFFFu;
+            if (hmInRegion) {
+                mRaw = heightmap[fineCount + uint(mi)];
+            }
+            cachedMacro = (mRaw == 0xFFFFFFFFu) ? -65 : int(mRaw) - 64;
+        }
+        mTop = cachedMacro;
+        // Jump across a whole 256-block macro cell while the ray is above every
+        // surface in it (mTop). The macro top is a conservative over-estimate, so
+        // a jump can only land at or above the true hit — the real march resumes
+        // from there.
+        if (cell.y > mTop) {
+#ifdef VOXELR_PROFILE
+            mr.tierAttempts[0]++;
+#endif
+            int xRel = cell.x - (u_SpatialOrigin.x << 4);
+            int zRel = cell.z - (u_SpatialOrigin.y << 4);
+            float tExitX = tMax.x + tDelta.x * (step.x > 0 ? float((xRel & ~255) + 256 - xRel - 1) : float(xRel - (xRel & ~255)));
+            float tExitZ = tMax.z + tDelta.z * (step.z > 0 ? float((zRel & ~255) + 256 - zRel - 1) : float(zRel - (zRel & ~255)));
+            float tJump = min(tExitX, tExitZ);
+            if (step.y > 0) {
+                // No Y clamp on the ascending branch: the ray is already above
+                // mTop, so the plane crossing is in the PAST. Clamping tJump to
+                // it (tY < t) made `tJump > t` fail and silently cancelled the
+                // jump, so every ascending ray lost the 256-block stride and
+                // marched 1 block per step until maxSteps.
+            } else if (step.y < 0) {
+                   float tY = tMax.y + tDelta.y * float(cell.y - mTop - 1);
+                   if (tY > 0.0) tJump = min(tJump, tY);
+            }
+            if (tJump > t) {
+#ifdef VOXELR_PROFILE
+                float tPreTier0 = t;
+#endif
+                t = tNudge(tJump);
+#ifdef VOXELR_PROFILE
+        if (t <= tJump) mr.nudgeIneffective++;
+#endif
+                vec3 newPos = ro + rd * t;
+                cell = ivec3(floor(newPos));
+                tMax.x = (step.x > 0 ? (float(cell.x) + 1.0 - newPos.x) : (newPos.x - float(cell.x))) * tDelta.x + t;
+                tMax.y = (step.y > 0 ? (float(cell.y) + 1.0 - newPos.y) : (newPos.y - float(cell.y))) * tDelta.y + t;
+                tMax.z = (step.z > 0 ? (float(cell.z) + 1.0 - newPos.z) : (newPos.z - float(cell.z))) * tDelta.z + t;
+                if (tJump >= tExitX && tExitX <= tExitZ)        lastFace = step.x > 0 ? 1u : 0u;
+                else if (tExitZ <= tExitX && tJump >= tExitZ)   lastFace = step.z > 0 ? 5u : 4u;
+                else                                            lastFace = step.y > 0 ? 3u : 2u;
+#ifdef VOXELR_PROFILE
+                mr.tierFires[0]++;
+                mr.tierSavedX16[0] += uint(max(tJump - tPreTier0, 0.0) * 16.0);
+                mr.macroSkyJumps++;
+#endif
+                continue;
+            }
+        }
+
+        int m2i = (hdx >> 2) * macro2SizeZ + (hdz >> 2);
+        int m2Top;
+        if (m2i != cachedMacro2Key) {
+            cachedMacro2Key = m2i;
+            uint m2Raw = 0xFFFFFFFFu;
+            if (hmInRegion) {
+                m2Raw = heightmap[2u * fineCount + macroCount + uint(m2i)];
+            }
+            cachedMacro2 = (m2Raw == 0xFFFFFFFFu) ? -65 : int(m2Raw) - 64;
+        }
+        m2Top = cachedMacro2;
+        // Intermediate 64-block (4x4-chunk) air stride: same conservative
+        // over-estimate argument as the 256-block macro sky jump, one tier
+        // finer. Rays that skim below a macro top (e.g. heading toward distant
+        // terrain) still advance a whole 64-block cell per iteration instead of
+        // falling all the way back to the 16-block fine stride.
+        if (cell.y > m2Top) {
+#ifdef VOXELR_PROFILE
+            mr.tierAttempts[1]++;
+#endif
+            int xRel = cell.x - (u_SpatialOrigin.x << 4);
+            int zRel = cell.z - (u_SpatialOrigin.y << 4);
+            float tExitX = tMax.x + tDelta.x * (step.x > 0 ? float((xRel & ~63) + 64 - xRel - 1) : float(xRel - (xRel & ~63)));
+            float tExitZ = tMax.z + tDelta.z * (step.z > 0 ? float((zRel & ~63) + 64 - zRel - 1) : float(zRel - (zRel & ~63)));
+            float tJump = min(tExitX, tExitZ);
+            if (step.y < 0) {
+float tY = tMax.y + tDelta.y * float(cell.y - m2Top - 1);
+                   if (tY > 0.0) tJump = min(tJump, tY);
+            }
+            if (tJump > t) {
+#ifdef VOXELR_PROFILE
+                float tPreTier1 = t;
+#endif
+                t = tNudge(tJump);
+#ifdef VOXELR_PROFILE
+        if (t <= tJump) mr.nudgeIneffective++;
+#endif
+                vec3 newPos = ro + rd * t;
+                cell = ivec3(floor(newPos));
+                tMax.x = (step.x > 0 ? (float(cell.x) + 1.0 - newPos.x) : (newPos.x - float(cell.x))) * tDelta.x + t;
+                tMax.y = (step.y > 0 ? (float(cell.y) + 1.0 - newPos.y) : (newPos.y - float(cell.y))) * tDelta.y + t;
+                tMax.z = (step.z > 0 ? (float(cell.z) + 1.0 - newPos.z) : (newPos.z - float(cell.z))) * tDelta.z + t;
+                if (tJump >= tExitX && tExitX <= tExitZ)      lastFace = step.x > 0 ? 1u : 0u;
+                else if (tExitZ <= tExitX && tJump >= tExitZ) lastFace = step.z > 0 ? 5u : 4u;
+                else                                          lastFace = step.y > 0 ? 3u : 2u;
+#ifdef VOXELR_PROFILE
+                mr.tierFires[1]++;
+                mr.tierSavedX16[1] += uint(max(tJump - tPreTier1, 0.0) * 16.0);
+                mr.macro2SkyJumps++;
+#endif
+                continue;
+            }
+        }
+
+        int ci = hdx * u_SpatialSize.y + hdz;
+        int hmTop;
+        int floorTop;
+        if (ci != cachedHmKey) {
+            cachedHmKey = ci;
+            uint hmRaw = 0xFFFFFFFFu;
+            uint floorRaw = 0xFFFFFFFFu;
+            if (hmInRegion) {
+                hmRaw = heightmap[uint(ci)];
+                floorRaw = heightmap[fineCount + macroCount + uint(ci)];
+            }
+            cachedHm = (hmRaw == 0xFFFFFFFFu) ? -65 : int(hmRaw) - 64;
+            cachedFloor = (floorRaw == 0xFFFFFFFFu) ? -65 : int(floorRaw) - 64;
+        }
+        hmTop = cachedHm;
+        floorTop = cachedFloor;
+
+        int chunkXZ = ((cell.x >> 4) & 0xFFFF) << 16 | ((cell.z >> 4) & 0xFFFF);
+        int chunkY = cell.y >> 4;
+        if (chunkXZ != curChunkXZ || chunkY != curChunkY) {
+            curChunkXZ = chunkXZ;
+            curChunkY = chunkY;
+            ivec3 chunkId = ivec3(cell.x >> 4, cell.y >> 4, cell.z >> 4);
+            lookupChunk(chunkId, curSlot, curMaskLo, curMaskHi, curIsWater);
+        }
+
+        bool m1 = cell.y > hmTop;
+        bool m2 = waterCol.w >= 0.0 && step.y < 0 && cell.y > floorTop && floorTop >= -64;
+        // chunkEmpty (m3) and water (m4) skip tiers were removed: F4 measured
+        // both as net loss (near-zero fires, ~0 iterations saved). When a chunk
+        // is empty its mask is all-zero, so m5 already covers that case.
+        int sx = (cell.x & 15) / 4;
+        int sy = (cell.y & 15) / 4;
+        int sz = (cell.z & 15) / 4;
+        uint subIdx = uint(sy * 16 + sz * 4 + sx);
+        uint subBit = (subIdx < 32u ? curMaskLo : curMaskHi) >> (subIdx & 31u);
+        bool m5 = (subBit & 1u) == 0u;
+
+        if (m1 || m2 || m5) {
+#ifdef VOXELR_PROFILE
+            if (m1) mr.tierAttempts[2]++;
+            if (m2) mr.tierAttempts[3]++;
+            if (m5) mr.tierAttempts[6]++;
+#endif
+            ivec3 co16 = cell & ~15;
+            ivec3 ce16 = co16 + 16;
+            float tExitX16 = tMax.x + tDelta.x * (step.x > 0 ? float(ce16.x - cell.x - 1) : float(cell.x - co16.x));
+            float tExitZ16 = tMax.z + tDelta.z * (step.z > 0 ? float(ce16.z - cell.z - 1) : float(cell.z - co16.z));
+
+            // m1 requires cell.y > hmTop. On the descending branch the crossing
+            // is in the future, so it correctly caps the stride. On the
+            // ASCENDING branch hmTop - cell.y is negative: the ray already
+            // passed that plane, and clamping to it (tY1 < t) made f1 false and
+            // threw away the 16-block stride. Only the future branch may clamp.
+            float tY1 = (step.y < 0) ? (tMax.y + tDelta.y * float(cell.y - hmTop - 1)) : 1.0e30;
+            float tJump1 = min(tExitX16, tExitZ16);
+            if (tY1 > 0.0) tJump1 = min(tJump1, tY1);
+
+            float tY2 = tMax.y + tDelta.y * float(cell.y - floorTop - 1);
+            float tJump2 = min(tExitX16, tExitZ16);
+            if (tY2 > 0.0) tJump2 = min(tJump2, tY2);
+
+#ifdef VOXELR_PROFILE
+            // A tier that wanted to stride but was clamped into the past: this is
+            // the exact failure that made distant terrain vanish into dots.
+            if (m1 && !(tJump1 > t)) mr.canceledStrides++;
+            if (m2 && !(tJump2 > t)) mr.canceledStrides++;
+#endif
+
+            bool f1 = m1 && tJump1 > t;
+            bool f2 = m2 && tJump2 > t;
+            bool f5 = m5;
+
+            int w = 6;
+            w = f5 ? 5 : w;
+            w = f2 ? 2 : w;
+            w = f1 ? 1 : w;
+
+            uint fx = step.x > 0 ? 1u : 0u;
+            uint fz = step.z > 0 ? 5u : 4u;
+            uint fy = step.y > 0 ? 3u : 2u;
+
+            // The 4-block submask exit and its face are only ever selected when the
+            // submask jump (w == 5) wins, which is rare. Computing them on every
+            // iteration was ~18 wasted ops on the hot path; compute lazily.
+            float tExitSub = 0.0;
+            uint faceSub = 0u;
+            if (w == 5) {
+                ivec3 co4 = cell & ~3;
+                ivec3 ce4 = co4 + 4;
+                float dx4 = step.x > 0 ? float(ce4.x - cell.x - 1) : float(cell.x - co4.x);
+                float dy4 = step.y > 0 ? float(ce4.y - cell.y - 1) : float(cell.y - co4.y);
+                float dz4 = step.z > 0 ? float(ce4.z - cell.z - 1) : float(cell.z - co4.z);
+                float tExitX4 = tMax.x + tDelta.x * dx4;
+                float tExitY4 = tMax.y + tDelta.y * dy4;
+                float tExitZ4 = tMax.z + tDelta.z * dz4;
+                tExitSub = min(min(tExitX4, tExitY4), tExitZ4);
+                faceSub = (tExitX4 <= tExitY4 && tExitX4 <= tExitZ4) ? fx
+                        : ((tExitY4 <= tExitZ4) ? fy : fz);
+            }
+
+            float tSel = w == 5 ? tExitSub
+                       : w == 2 ? tJump2
+                       : tJump1;
+
+            if (w < 6) {
+                uint face1 = (tJump1 >= tExitX16 && tExitX16 <= tExitZ16) ? fx
+                           : ((tExitZ16 <= tExitX16 && tJump1 >= tExitZ16) ? fz : fy);
+                // Mirror face1: when the jump is a Y-descend onto the floor, the
+                // face crossed is the block's top/bottom, not a horizontal side.
+                // Picking a side here shades/UVs the seabed top as a wall face
+                // (the stretched underwater blobs).
+                uint face2 = (tJump2 >= tExitX16 && tExitX16 <= tExitZ16) ? fx
+                           : ((tExitZ16 <= tExitX16 && tJump2 >= tExitZ16) ? fz : fy);
+                uint faceSel = w == 5 ? faceSub
+                             : w == 2 ? face2
+                             : face1;
+
+#ifdef VOXELR_PROFILE
+                float tPreFine = t;
+#endif
+                t = tNudge(tSel);
+#ifdef VOXELR_PROFILE
+    if (t <= tSel) mr.nudgeIneffective++;
+    mr.tierFires[w + 1]++;
+    mr.tierSavedX16[w + 1] += uint(max(tSel - tPreFine, 0.0) * 16.0);
+#endif
+                vec3 newPos = ro + rd * t;
+                cell = ivec3(floor(newPos));
+                tMax.x = (step.x > 0 ? (float(cell.x) + 1.0 - newPos.x) : (newPos.x - float(cell.x))) * tDelta.x + t;
+                tMax.y = (step.y > 0 ? (float(cell.y) + 1.0 - newPos.y) : (newPos.y - float(cell.y))) * tDelta.y + t;
+                tMax.z = (step.z > 0 ? (float(cell.z) + 1.0 - newPos.z) : (newPos.z - float(cell.z))) * tDelta.z + t;
+                lastFace = faceSel;
+#ifdef VOXELR_PROFILE
+                if (w == 2) mr.fineWaterJumps++;
+#endif
+                continue;
+            }
+        }
+
+        uint bi = 0u;
+#ifdef VOXELR_PROFILE
+        blockTests++;
+#endif
+        {
+            int lx = cell.x & 15;
+            int ly = cell.y & 15;
+            int lz = cell.z & 15;
+            uint idx = uint((ly << 8) | (lz << 4) | lx);
+            bi = readBlockId(curSlot, idx);
+        }
+
+        if (bi != 0u && shapeOffsets[bi] == -1) {
+            uint tt = tintType[bi] & 0xFFu;
+            // Water is tagged tt==3 at build time (AtlasUVBuffer); no per-hit
+            // buffer fetch needed — matches the reference hot path.
+            if (tt == 3u) {
+#ifdef VOXELR_PROFILE
+                    mr.waterBlockSteps++;
+#endif
+                    hitWater = 1.0;
+                    surfY = max(surfY, float(cell.y) + 1.0);
+                    if (waterCol.w < 0.0) {
+                        uint atlasFace = lastFace ^ 1u;
+                        vec3 hitPos = ro + rd * t;
+                        vec2 atlasUv = vec2(0.5);
+                        vec4 uvRect = atlasUVs[bi * 6u + atlasFace];
+                        if (!shadeOff(5)) {
+                            vec3 fp = fract(hitPos);
+                            vec2 uv;
+                            if (lastFace == 0u || lastFace == 1u) uv = vec2(fp.z, fp.y);
+                            else if (lastFace == 2u || lastFace == 3u) uv = vec2(fp.x, fp.z);
+                            else uv = vec2(fp.x, fp.y);
+                            atlasUv = vec2(mix(uvRect.x, uvRect.y, uv.x),
+                                (lastFace == 0u || lastFace == 1u || lastFace == 4u || lastFace == 5u)
+                                ? mix(uvRect.w, uvRect.z, uv.y)
+                                : mix(uvRect.z, uvRect.w, uv.y));
+                        }
+                        float depth = 0.5;
+                        if (!shadeOff(7)) {
+                            vec3 depthPos = ro + rd * t;
+                            vec4 clipPos = u_ViewProjection * vec4(depthPos, 1.0);
+                            depth = clipPos.z / clipPos.w * 0.5 + 0.5;
+                        }
+#ifndef VOXELR_NOSHADE
+                        vec4 texColor = vec4(1.0);
+                        if (!shadeOff(1)) texColor = sampleAtlasGrad(atlasUv, uvRect, lastFace, t, rd);
+#else
+                        vec4 texColor = vec4(1.0);
+#endif
+
+#ifndef VOXELR_NOSHADE
+                        vec3 vLight = vec3(1.0);
+                        if (!shadeOff(2)) vLight = readLight(cell);
+                        vec3 col = texColor.rgb;
+                        if (!shadeOff(8)) col *= FACE_SHADE[lastFace];
+                        if (!shadeOff(2) && !shadeOff(8)) col = shadeSurface(vLight, col);
+
+                        if (!shadeOff(4)) {
+                        uint pk = tintPkClass(curSlot, cell, 2u);
+                        col *= unpack565(pk);
+                        }
+#else
+                        vec3 col = vec3(0.6, 0.8, 1.0);
+#endif
+
+#ifdef VOXELR_PROFILE
+                        mr.waterRays++;
+                        mr.shades++;
+#endif
+                        waterCol = vec4(col, max(texColor.a, 0.3));
+                        waterDepth = depth;
+                    }
+                } else {
+                    uint atlasFace = lastFace ^ 1u;
+                    vec3 hitPos = ro + rd * t;
+                    vec2 uv = vec2(0.0);
+                    vec2 atlasUv = vec2(0.5);
+                    vec4 uvRect = atlasUVs[bi * 6u + atlasFace];
+                    if (!shadeOff(5)) {
+                        vec3 fp = fract(hitPos);
+                        if (lastFace == 0u || lastFace == 1u) uv = vec2(fp.z, fp.y);
+                        else if (lastFace == 2u || lastFace == 3u) uv = vec2(fp.x, fp.z);
+                        else uv = vec2(fp.x, fp.y);
+                        atlasUv = vec2(mix(uvRect.x, uvRect.y, uv.x),
+                            (lastFace == 0u || lastFace == 1u || lastFace == 4u || lastFace == 5u)
+                            ? mix(uvRect.w, uvRect.z, uv.y)
+                            : mix(uvRect.z, uvRect.w, uv.y));
+                    }
+#ifndef VOXELR_NOSHADE
+                    vec4 texColor = vec4(1.0);
+                    if (!shadeOff(1)) texColor = sampleAtlasGrad(atlasUv, uvRect, lastFace, t, rd);
+#else
+                    vec4 texColor = vec4(1.0);
+#endif
+
+                    if (voxelr_cutout(bi, texColor.a)) {
+                    float depth = 0.5;
+                    if (!shadeOff(7)) {
+                        vec3 depthPos = ro + rd * t;
+                        vec4 clipPos = u_ViewProjection * vec4(depthPos, 1.0);
+                        depth = clipPos.z / clipPos.w * 0.5 + 0.5;
+                    }
+
+#ifndef VOXELR_NOSHADE
+                    vec3 vLight = vec3(1.0);
+                    if (!shadeOff(2)) {
+                        vLight = (u_SmoothLighting == 1u)
+                            ? readFaceLightSmooth(cell, lastFace ^ 1u, hitPos)
+                            : readFaceLight(cell, lastFace ^ 1u);
+                    }
+                    vec3 albedo = texColor.rgb;
+                    if (!shadeOff(8)) albedo *= FACE_SHADE[lastFace];
+                    if (tt != 0u && !shadeOff(4)) {
+                        uint pk = tintPk(curSlot, cell, tt, bi);
+                        vec3 tintColor = unpack565(pk);
+                        bool sideFace = lastFace == 0u || lastFace == 1u
+                            || lastFace == 4u || lastFace == 5u;
+                        if (tt == 1u && sideFace && (tintType[bi] & 0x400u) != 0u
+                                && u_GrassOverlay.y > u_GrassOverlay.x) {
+                            // Vanilla's grass side is two model layers: an
+                            // untinted dirt base plus the tinted
+                            // grass_block_side_overlay fringe. Sample the
+                            // overlay with the same face UVs and alpha-composite
+                            // it, instead of the old smoothstep gradient that
+                            // washed the whole top strip green.
+                            vec2 ovUv = vec2(
+                                mix(u_GrassOverlay.x, u_GrassOverlay.y, uv.x),
+                                mix(u_GrassOverlay.w, u_GrassOverlay.z, uv.y));
+                            vec4 ov = sampleAtlasGrad(ovUv, u_GrassOverlay,
+                                                      lastFace, t, rd);
+                            vec3 ovShade = shadeOff(8) ? vec3(1.0)
+                                                       : vec3(FACE_SHADE[lastFace]);
+                            albedo = mix(albedo, ov.rgb * tintColor * ovShade, ov.a);
+                        } else if (tt == 1u && sideFace) {
+                            // Overlay layer unavailable (resource pack without
+                            // one): keep the old top-strip fade so the dirt side
+                            // is never tinted green all the way down.
+                            float tf = smoothstep(0.7, 0.95, uv.y);
+                            albedo *= mix(vec3(1.0), tintColor, tf);
+                        } else if (tt == 1u && (tintType[bi] & 0x400u) != 0u) {
+                            // Grass block: vanilla tints only the top face.
+                            // lastFace is the opposite of the visible face, so
+                            // visible UP == lastFace 2. The bottom stays dirt.
+                            if (lastFace == 2u) albedo *= tintColor;
+                        } else {
+                            albedo *= tintColor;
+                        }
+                    }
+                    vec3 col = albedo;
+                    if (!shadeOff(2) && !shadeOff(8)) col = shadeSurface(vLight, albedo);
+#ifdef VOXELR_PROFILE
+                    mr.shades++;
+#endif
+
+                    // Public contract: hit.t is the distance ALONG THE RAY, so
+                    // hit.pos = ro + rd * hit.t must reconstruct hitPos EXACTLY.
+                    // The march parameter t IS that value. `length(hitPos -
+                    // u_CameraPos)` is the CAMERA distance, which equals t only
+                    // for the primary ray (ro == u_CameraPos); for a reflection /
+                    // other secondary ray it makes hit.pos land short of the real
+                    // surface, so the next bounce starts in the wrong cell and
+                    // drifts off the geometry (leaks / distortion).
+                    float dist = t;
+                    if (u_HideFog == 0u && !shadeOff(3)) {
+                        col = applyVanillaFog(col, hitPos);
+                    }
+#else
+                    vec3 albedo = vec3(1.0);
+                    vec3 col = vec3(0.8);
+                    float dist = t;   // ray parameter; see the contract note above
+#endif
+
+                    mr.color = col;
+                    mr.baseColor = albedo;
+#ifndef VOXELR_NOSHADE
+                    mr.light = vLight;
+#else
+                    mr.light = vec3(1.0);
+#endif
+                    mr.blockId = bi;
+                    // Public RayHit contract (spec §RayHit): `face` is the
+                    // visible hit face and `normal` is the OUTWARD surface
+                    // normal facing the ray. lastFace is the face we entered
+                    // THROUGH (direction of travel) = the OPPOSITE of the
+                    // visible face — the same reason every atlas/light lookup
+                    // above indexes with lastFace ^ 1u. The AABB path stores the
+                    // visible face too (bestFace), so emit lastFace ^ 1u here to
+                    // keep both paths consistent. Without the flip, hit.normal
+                    // points into the solid, so any `hit.pos + hit.normal * eps`
+                    // reflection origin starts inside the block and self-hits.
+                    mr.face = lastFace ^ 1u;
+                    mr.normal = faceNormalVec(lastFace ^ 1u);
+                    mr.kind = 0u;
+                    mr.clipDepth = depth;
+                    mr.hitSomething = true;
+                    mr.hitDist = dist;
+#ifdef VOXELR_PROFILE
+                    mr.steps = steps;
+                    mr.blockTests = blockTests;
+                    mr.exitReason = 1u;
+#endif
+                    return mr;
+                }
+            }
+        }
+        else if (shapeOffsets[bi] >= 0) {
+            int shapeOff = shapeOffsets[bi];
+            float numAABBs_f = shapeData[shapeOff];
+            int numAABBs = int(numAABBs_f + 0.5);
+            int dataOff = shapeOff + 1;
+
+            float tExit = min(min(tMax.x, tMax.y), tMax.z);
+            vec3 tro = ro + rd * t;
+            vec3 voxOrigin = vec3(float(cell.x), float(cell.y), float(cell.z));
+            vec3 invDir = 1.0 / max(abs(rd), 1e-10) * vec3(
+                rd.x >= 0.0 ? 1.0 : -1.0,
+                rd.y >= 0.0 ? 1.0 : -1.0,
+                rd.z >= 0.0 ? 1.0 : -1.0
+            );
+
+            float bestT = 1e10;
+            int bestFace = -1;
+            vec2 bestUV = vec2(0.0);
+            vec3 bestHitWorld = vec3(0.0);
+
+            for (int ai = 0; ai < numAABBs; ai++) {
+                vec3 boxMin = vec3(shapeData[dataOff], shapeData[dataOff+1], shapeData[dataOff+2]);
+                vec3 boxMax = vec3(shapeData[dataOff+3], shapeData[dataOff+4], shapeData[dataOff+5]);
+                int faceMask = int(shapeData[dataOff+6] + 0.5);
+                dataOff += 7;
+
+                vec3 aMin = voxOrigin + boxMin;
+                vec3 aMax = voxOrigin + boxMax;
+                vec3 t1 = (aMin - tro) * invDir;
+                vec3 t2 = (aMax - tro) * invDir;
+                vec3 tminV = min(t1, t2);
+                vec3 tmaxV = max(t1, t2);
+                float tNear = max(max(tminV.x, tminV.y), tminV.z);
+                float tFar = min(min(tmaxV.x, tmaxV.y), tmaxV.z);
+
+                if (tNear < tFar && tFar > 0.0 && tNear < tExit && tNear < bestT) {
+                    float tHit = max(tNear, 0.0);
+                    int axis = 0;
+                    float bestDist = abs(tNear - tminV.x);
+                    if (abs(tNear - tminV.y) < bestDist) { axis = 1; bestDist = abs(tNear - tminV.y); }
+                    if (abs(tNear - tminV.z) < bestDist) { axis = 2; }
+                    int face = rd[axis] > 0.0 ? (axis * 2) : (axis * 2 + 1);
+                    if ((faceMask & (1 << face)) == 0) continue;
+                    vec3 hitWorld = tro + rd * tHit;
+                    vec3 hitLocal = hitWorld - voxOrigin;
+                    vec2 hitUv;
+                    if (face == 0 || face == 1) hitUv = vec2(hitLocal.z, hitLocal.y);
+                    else if (face == 2 || face == 3) hitUv = vec2(hitLocal.x, hitLocal.z);
+                    else hitUv = vec2(hitLocal.x, hitLocal.y);
+                    bestT = tHit;
+                    bestFace = face;
+                    bestUV = hitUv;
+                    bestHitWorld = hitWorld;
+                }
+            }
+
+            if (bestFace >= 0) {
+                uint atlasFace = uint(bestFace);
+                vec4 uvRect = atlasUVs[bi * 6u + atlasFace];
+                vec2 atlasUv = vec2(mix(uvRect.x, uvRect.y, bestUV.x),
+                                    (bestFace == 0 || bestFace == 1 || bestFace == 4 || bestFace == 5)
+                                    ? mix(uvRect.w, uvRect.z, bestUV.y)
+                                    : mix(uvRect.z, uvRect.w, bestUV.y));
+#ifndef VOXELR_NOSHADE
+                vec4 texColor = sampleAtlasGrad(atlasUv, uvRect, atlasFace,
+                                                length(bestHitWorld - u_CameraPos), rd);
+#else
+                vec4 texColor = vec4(1.0);
+#endif
+
+                if (voxelr_cutout(bi, texColor.a)) {
+                    vec4 clipPos = u_ViewProjection * vec4(bestHitWorld, 1.0);
+                    float depth = clipPos.z / clipPos.w * 0.5 + 0.5;
+
+#ifndef VOXELR_NOSHADE
+                    vec3 vLight = (u_SmoothLighting == 1u)
+                        ? readFaceLightSmooth(cell, uint(bestFace), bestHitWorld)
+                        : readFaceLight(cell, uint(bestFace));
+                    vec3 albedo = texColor.rgb * FACE_SHADE[bestFace ^ 1];
+                    uint tt = tintType[bi] & 0xFFu;
+                    if (tt != 0u) {
+                        uint pk = tintPk(curSlot, cell, tt, bi);
+                        vec3 tintColor = unpack565(pk);
+                        albedo *= tintColor;
+                    }
+                    vec3 col = shadeSurface(vLight, albedo);
+#ifdef VOXELR_PROFILE
+                    mr.shades++;
+#endif
+
+                    float dist = t + bestT;   // ray parameter (cell entry t + sub-hit bestT)
+                    if (u_HideFog == 0u) {
+                        col = applyVanillaFog(col, bestHitWorld);
+                    }
+#else
+                    vec3 albedo = vec3(1.0);
+                    vec3 col = vec3(0.8);
+                    float dist = t + bestT;   // ray parameter (cell entry t + sub-hit bestT)
+#endif
+
+                    mr.color = col;
+                    mr.baseColor = albedo;
+#ifndef VOXELR_NOSHADE
+                    mr.light = vLight;
+#else
+                    mr.light = vec3(1.0);
+#endif
+                    mr.blockId = bi;
+                    mr.face = uint(bestFace);
+                    mr.normal = faceNormalVec(uint(bestFace));
+                  mr.kind = 1u;
+                  mr.clipDepth = depth;
+                  mr.hitSomething = true;
+                  mr.hitDist = dist;
+#ifdef VOXELR_PROFILE
+                  mr.steps = steps;
+                  mr.blockTests = blockTests;
+                  mr.exitReason = 1u;
+#endif
+                  return mr;
+                }
+            }
+        }
+        else if (shapeOffsets[bi] < -1) {
+            // Surface kelp/seagrass: this cell holds the plant instead of the
+            // water block, so no water surface exists in the voxel data. Record
+            // the surface it replaced before the triangle test, so grazing rays
+            // that miss the cross still see it. Reuse the fetched tint word in
+            // the hit path below so this costs no extra table read.
+            uint meshTint = tintType[bi];
+            if (waterCol.w < 0.0 && (meshTint & 0x100u) != 0u) {
+                hitWater = 1.0;
+                surfY = max(surfY, float(cell.y) + 1.0);
+                waterCol = synthWaterSurface(ro, rd, t, cell, lastFace, curSlot);
+                vec4 synthClip = u_ViewProjection * vec4(ro + rd * t, 1.0);
+                waterDepth = synthClip.z / synthClip.w * 0.5 + 0.5;
+            }
+            int triOff = (-shapeOffsets[bi]) - 2;
+            float numTris_f = shapeData[triOff];
+            int numTris = int(-numTris_f + 0.5);
+            float flags = shapeData[triOff + 1];
+            bool useOffset = flags >= 0.5;
+            // Every mesh shape in the current data set is the hardcoded plant
+            // cross (numTris 4, flags 1.0): two vertical quads, one through the
+            // NW-SE diagonal (plane x - z = 0) and one through SW-NE
+            // (x + z = 1). Because those planes are fixed we skip the 4x triangle
+            // fetch + Moller-Trumbore entirely and do one ray-plane test per quad.
+            // Any future non-cross mesh (different tri count/flags) falls through
+            // to the general loop below.
+            bool isStdCross = (numTris == 4) && (flags >= 0.5 && flags < 1.5);
+
+            float tExit = min(min(tMax.x, tMax.y), tMax.z);
+            vec3 tro = ro + rd * t;
+            vec3 voxOrigin = vec3(float(cell.x), float(cell.y), float(cell.z));
+            if (useOffset) {
+                uint seed = uint(cell.x) * 374761393u + uint(cell.y) * 668265263u + uint(cell.z) * 1274126177u;
+                seed = (seed ^ (seed >> 13u)) * 1274126177u;
+                vec2 off = vec2(float(seed & 0xFFu), float((seed >> 8u) & 0xFFu)) / 255.0 * 0.24 - 0.12;
+                voxOrigin += vec3(off.x, 0.0, off.y);
+            }
+            vec3 localRo = tro - voxOrigin;
+
+            float bestT = 1e10;
+            vec3 bestHitWorld = vec3(0.0);
+            vec4 texColor = vec4(0.0);
+            bool gotHit = false;
+
+            if (isStdCross) {
+                float tA = 1e10, tB = 1e10;
+                vec2 uvA = vec2(0.0), uvB = vec2(0.0);
+
+                float denA = rd.x - rd.z;
+                if (abs(denA) > 1e-8) {
+                    float ta = (localRo.z - localRo.x) / denA;
+                    vec3 pa = localRo + rd * ta;
+                    if (ta > 0.0 && pa.x >= 0.0 && pa.x <= 1.0 && pa.y >= 0.0 && pa.y <= 1.0) {
+                        tA = ta; uvA = pa.xy;
+                    }
+                }
+                float denB = rd.x + rd.z;
+                if (abs(denB) > 1e-8) {
+                    float tb = (1.0 - localRo.x - localRo.z) / denB;
+                    vec3 pb = localRo + rd * tb;
+                    if (tb > 0.0 && pb.x >= 0.0 && pb.x <= 1.0 && pb.y >= 0.0 && pb.y <= 1.0) {
+                        tB = tb; uvB = vec2(1.0 - pb.x, pb.y);
+                    }
+                }
+
+                // Nearest quad first; a transparent texel falls through to the other.
+                float tFirst = tA, tSecond = tB;
+                vec2 uvFirst = uvA, uvSecond = uvB;
+                if (tB < tA) { tFirst = tB; tSecond = tA; uvFirst = uvB; uvSecond = uvA; }
+
+                if (tFirst < tExit) {
+#ifndef VOXELR_NOSHADE
+                    vec4 uvRect = atlasUVs[bi * 6u];
+                    vec4 texel = sampleAtlasIso(vec2(mix(uvRect.x, uvRect.y, uvFirst.x),
+                                                     mix(uvRect.w, uvRect.z, uvFirst.y)),
+                                                uvRect, t + tFirst);
+#else
+                    vec4 texel = vec4(1.0);
+#endif
+                    if (texel.a >= 0.5) {
+                        bestT = tFirst;
+                        bestHitWorld = tro + rd * tFirst;
+                        texColor = texel;
+                        gotHit = true;
+                    }
+#ifndef VOXELR_NOSHADE
+                    else if (tSecond < tExit) {
+                        vec4 texel2 = sampleAtlasIso(vec2(mix(uvRect.x, uvRect.y, uvSecond.x),
+                                                          mix(uvRect.w, uvRect.z, uvSecond.y)),
+                                                     uvRect, t + tSecond);
+                        if (texel2.a >= 0.5) {
+                            bestT = tSecond;
+                            bestHitWorld = tro + rd * tSecond;
+                            texColor = texel2;
+                            gotHit = true;
+                        }
+                    }
+#endif
+                }
+            } else {
+                int dataOff = triOff + 2;
+                for (int ti = 0; ti < numTris; ti++) {
+                    vec3 v0 = vec3(shapeData[dataOff], shapeData[dataOff+1], shapeData[dataOff+2]);
+                    vec2 uv0 = vec2(shapeData[dataOff+3], shapeData[dataOff+4]);
+                    vec3 v1 = vec3(shapeData[dataOff+5], shapeData[dataOff+6], shapeData[dataOff+7]);
+                    vec2 uv1 = vec2(shapeData[dataOff+8], shapeData[dataOff+9]);
+                    vec3 v2 = vec3(shapeData[dataOff+10], shapeData[dataOff+11], shapeData[dataOff+12]);
+                    vec2 uv2 = vec2(shapeData[dataOff+13], shapeData[dataOff+14]);
+                    dataOff += 15;
+
+                    float tTri; vec2 bary;
+                    if (hitTriangle(localRo, rd, v0, v1, v2, tTri, bary) && tTri < tExit && tTri < bestT) {
+                        vec2 baryUv = uv0 + (uv1 - uv0) * bary.x + (uv2 - uv0) * bary.y;
+                        vec4 texel;
+#ifndef VOXELR_NOSHADE
+                        if (useOffset) {
+                            vec4 uvRect = atlasUVs[bi * 6u];
+                            vec2 atlasUv = vec2(mix(uvRect.x, uvRect.y, baryUv.x),
+                                                mix(uvRect.w, uvRect.z, baryUv.y));
+                            texel = sampleAtlasIso(atlasUv, uvRect, t + tTri);
+                        } else {
+                            texel = sampleAtlasIso(baryUv, vec4(0.0, 1.0, 1.0, 0.0), t + tTri);
+                        }
+#else
+                        texel = vec4(1.0);
+#endif
+                        if (texel.a >= 0.5) {
+                            bestT = tTri;
+                            bestHitWorld = tro + rd * tTri;
+                            texColor = texel;
+                            gotHit = true;
+                        }
+                    }
+                }
+            }
+
+            if (gotHit) {
+                vec4 clipPos = u_ViewProjection * vec4(bestHitWorld, 1.0);
+                float depth = clipPos.z / clipPos.w * 0.5 + 0.5;
+#ifndef VOXELR_NOSHADE
+                vec3 vLight = readLight(cell);
+                vec3 albedo = texColor.rgb * 0.8;
+                uint tt = meshTint & 0xFFu;
+                if (tt != 0u) {
+                    uint pk = tintPk(curSlot, cell, tt, bi);
+                    vec3 tintColor = unpack565(pk);
+                    albedo *= tintColor;
+                }
+                vec3 col = shadeSurface(vLight, albedo);
+
+                float dist = t + bestT;   // ray parameter (cell entry t + sub-hit bestT)
+                if (u_HideFog == 0u) {
+                    col = applyVanillaFog(col, bestHitWorld);
+                }
+#else
+                vec3 albedo = vec3(1.0);
+                vec3 col = vec3(0.8);
+                float dist = t + bestT;   // ray parameter (cell entry t + sub-hit bestT)
+#endif
+
+                mr.color = col;
+                mr.baseColor = albedo;
+#ifndef VOXELR_NOSHADE
+                mr.light = vLight;
+#else
+                mr.light = vec3(1.0);
+#endif
+                mr.blockId = bi;
+                mr.face = 0u;
+                mr.normal = vec3(0.0, 1.0, 0.0);
+                  mr.kind = 2u;
+                  mr.clipDepth = depth;
+                  mr.hitSomething = true;
+                  mr.hitDist = dist;
+#ifdef VOXELR_PROFILE
+                  mr.steps = steps;
+                  mr.blockTests = blockTests;
+                  mr.exitReason = 1u;
+#endif
+                  return mr;
+            }
+        }
+
+        if (tMax.x < tMax.y) {
+            if (tMax.x < tMax.z) {
+                t = tMax.x; cell.x += step.x; tMax.x += tDelta.x;
+                lastFace = step.x > 0 ? 1u : 0u;
+            } else {
+                t = tMax.z; cell.z += step.z; tMax.z += tDelta.z;
+                lastFace = step.z > 0 ? 5u : 4u;
+            }
+        } else {
+            if (tMax.y < tMax.z) {
+                t = tMax.y; cell.y += step.y; tMax.y += tDelta.y;
+                lastFace = step.y > 0 ? 3u : 2u;
+            } else {
+                t = tMax.z; cell.z += step.z; tMax.z += tDelta.z;
+                lastFace = step.z > 0 ? 5u : 4u;
+            }
+        }
+    }
+
+#ifdef VOXELR_PROFILE
+    mr.steps = steps;
+    mr.blockTests = blockTests;
+    // A ray that fell out of the loop on a NaN/Inf t never hit the `t > maxDist`
+    // early-out; it exhausted maxSteps and is about to be reported as a miss.
+    // Counted so a regression to NaN stepping is visible in the F4 dump.
+    if (!(t < 1.0e30)) {
+        mr.nonFiniteRays = 1u;
+        mr.exitReason = 5u;
+    }
+    // exitReason still 0 means the loop counter ran out: the ray burned its whole
+    // budget without ever satisfying `t > maxDist`. Since t must advance >= 1.0 per
+    // stride, that is only possible if it stalled — and it is about to be reported
+    // as a miss (drawn as sky). This is the population under investigation.
+    if (mr.exitReason == 0u) mr.exitReason = 4u;
+    if (mr.exitReason == 4u) {
+        mr.spinSteps = steps;
+        mr.spinT = uint(clamp(t, 0.0, 1.0e9) * 16.0);
+        // Units: `cell` is in BLOCKS, u_SpatialOrigin is in CHUNKS (see
+        // lookupChunk). Compare chunk coords, not block coords, or every ray
+        // reads as "outside the region".
+        int chX = cell.x >> 4;
+        int chZ = cell.z >> 4;
+        int dx = chX - u_SpatialOrigin.x;
+        int dz = chZ - u_SpatialOrigin.y;
+        mr.spinOutRegion = (dx < 0 || dx >= u_SpatialSize.x
+                         || dz < 0 || dz >= u_SpatialSize.y) ? 1u : 0u;
+        mr.spinEmptySlot = (curSlot == EMPTY_KEY) ? 1u : 0u;
+        mr.spinHmMissing = (dx >= 0 && dx < u_SpatialSize.x
+                         && dz >= 0 && dz < u_SpatialSize.y
+                         && heightmap[uint(dx * u_SpatialSize.y + dz)] == 0xFFFFFFFFu) ? 1u : 0u;
+        mr.spinThin = (blockTests * 10u < steps) ? 1u : 0u;
+    }
+#endif
+    return mr;
+}
+
+// ---------------------------------------------------------------------------
+// VOXELR API v1 — default hook bodies. Each is guarded by VOXELR_PROVIDES_<hook>
+// so a pack may replace it with its own #define + body (see SHADER_API_DOC.md).
+// ---------------------------------------------------------------------------
+
+#ifndef VOXELR_PROVIDES_voxelr_sky
+vec3 voxelr_sky(vec3 rd, RayHit hit) {
+    return u_FogColor.rgb;
+}
+#endif
+
+#ifndef VOXELR_PROVIDES_voxelr_material
+SurfaceParams voxelr_material(uint blockId) {
+    SurfaceParams s;
+    // Direct-id table read (one texelFetch pair, no scan): the table is sized
+    // to the full 16-bit id space, so any live blockId lands on a real row
+    // (zeros for ids with no material → refl 0).
+    vec4 a = texelFetch(buf_Materials, int(blockId) * 2);
+    vec4 b = texelFetch(buf_Materials, int(blockId) * 2 + 1);
+    s.refl         = a.y;
+    s.gloss        = a.z;
+    s.metal        = a.w;
+    s.tint         = b.rgb;
+    s.transparency = b.a;
+    return s;
+}
+#endif
+
+#ifndef VOXELR_PROVIDES_voxelr_cutout
+// Cutout decision for one marched hit: does a texel with this alpha register?
+// Default = classic binary cutout (alpha >= 0.5), so alpha-mapped plants/leaves
+// punch through exactly as before. A pack that traces secondary rays through
+// TRANSLUCENT blocks overrides this to also accept a sub-threshold texel when
+// voxelr_penetrating is set, so its shadow/GI walk passes through and tints the
+// pane instead of registering only the opaque frame texels.
+bool voxelr_cutout(uint blockId, float alpha) {
+    return alpha >= 0.5;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Reflection utilities (API). The core NEVER calls these — a pack calls them to
+// build its own reflections / recursion. All policy (how many bounces, how far,
+// how much energy each carries) stays in the pack.
+// ---------------------------------------------------------------------------
+
+#ifndef VOXELR_PROVIDES_voxelr_bounce_hit
+// March one reflection ray off a surface. Lifts the origin clear of the surface
+// along its OUTWARD normal so the bounce cannot self-hit, then traces. This is
+// the piece every hand-rolled reflection needs (and the exact spot that breaks
+// if the origin is nudged the wrong way).
+//   pos        world hit position (RayHit.pos)
+//   outNormal  outward surface normal (RayHit.normal)
+//   reflDir    reflection direction, e.g. reflect(normalize(rayDir), outNormal)
+//   bias       how far to lift the origin along outNormal (world units)
+//   maxDist    reach of this bounce (author-chosen; pass u_FogFar for distance)
+// Returns true iff it hit opaque/water geometry.
+bool voxelr_bounce_hit(vec3 pos, vec3 outNormal, vec3 reflDir,
+                       float bias, float maxDist, out RayHit hit) {
+    voxelr_trace(pos + normalize(outNormal) * bias, reflDir, maxDist, hit);
+    return hit.hit;
+}
+#endif
+
+#ifndef VOXELR_PROVIDES_voxelr_fresnel
+// Schlick Fresnel reflectance at incidence angle cos(theta), for base
+// reflectance f0. Dielectrics: f0 ≈ 0.04. Metals: f0 = tint luminance.
+// Multiply per bounce to make a recursive reflection lose energy (converge).
+float voxelr_fresnel(float cosTheta, float f0) {
+    float c = clamp(1.0 - cosTheta, 0.0, 1.0);
+    return f0 + (1.0 - f0) * pow(c, 5.0);
+}
+#endif
+
+#ifndef VOXELR_PROVIDES_voxelr_light
+vec3 voxelr_light(uint blockId, uint face, vec3 pos) {
+    ivec3 cell = ivec3(floor(pos));
+    return (u_SmoothLighting == 1u)
+        ? readFaceLightSmooth(cell, face, pos)
+        : readFaceLight(cell, face);
+}
+#endif
+
+#ifndef VOXELR_PROVIDES_voxelr_volume
+vec3 voxelr_volume(vec3 ro, vec3 rd, float maxDist, RayHit hit) {
+    return vec3(0.0);
+}
+#endif
+
+#ifndef VOXELR_PROVIDES_voxelr_player
+bool voxelr_player(vec3 ro, vec3 rd, inout RayHit hit) {
+    return false;
+}
+#endif
+
+#ifndef VOXELR_PROVIDES_voxelr_trace
+void voxelr_trace(vec3 ro, vec3 rd, float maxDist, out RayHit hit) {
+    hit.hit = false;
+    hit.t = 0.0;
+    hit.pos = ro;
+    hit.normal = vec3(0.0);
+    hit.blockId = 0u;
+    hit.face = 0u;
+    hit.light = vec3(1.0);
+    hit.baseColor = vec3(0.0);
+    hit.kind = 0u;
+    hit.waterSurfY = -1e6;
+    hit.rayDir = rd;
+    hit.rayOrigin = ro;
+    hit.color = voxelr_sky(rd, hit);
+    hit.clipDepth = 1.0;
+    hit.waterAlpha = -1.0;
+    hit.waterColor = vec3(0.0);
+    hit.maskHit = 0.0;
+    hit.maskSurf = -1e6;
+#ifdef VOXELR_PROFILE
+    hit.marchSteps = 0u;
+    hit.marchBlockTests = 0u;
+    hit.waterSteps = 0u;
+    hit.waterRays = 0u;
+    hit.shades = 0u;
+    hit.macro2SkyJumps = 0u;
+    hit.macroSkyJumps = 0u;
+    hit.fineWaterJumps = 0u;
+    hit.waterBlockSteps = 0u;
+    hit.ascendRays = 0u;
+    hit.canceledStrides = 0u;
+    hit.nonFiniteRays = 0u;
+    // F4 spin forensics.
+    hit.exitReason = 0u;
+    hit.stallIters = 0u;
+    hit.spinSteps = 0u;
+    hit.spinT = 0u;
+    hit.spinMaxT = 0u;
+    hit.spinMaxSteps = 0u;
+    hit.spinOutRegion = 0u;
+    hit.spinEmptySlot = 0u;
+    hit.spinHmMissing = 0u;
+    hit.spinThin = 0u;
+    hit.nudgeIneffective = 0u;
+    for (int ti = 0; ti < 7; ti++) {
+        hit.tierAttempts[ti] = 0u;
+        hit.tierFires[ti] = 0u;
+        hit.tierSavedX16[ti] = 0u;
+    }
+#endif
+
+    vec4 waterCol = vec4(0.0, 0.0, 0.0, -1.0);
+    float waterDepth = 0.0;
+    float waterSeen = 0.0;
+    float surfY = -1e6;
+    MarchResult mr = marchRay(ro, rd, maxDist, waterSeen, surfY, waterCol, waterDepth);
+
+#ifdef VOXELR_PROFILE
+    hit.marchSteps = mr.steps;
+    hit.marchBlockTests = mr.blockTests;
+    hit.waterSteps = mr.waterSteps;
+    hit.waterRays = mr.waterRays;
+    hit.shades = mr.shades;
+    hit.macro2SkyJumps = mr.macro2SkyJumps;
+    hit.macroSkyJumps = mr.macroSkyJumps;
+    hit.fineWaterJumps = mr.fineWaterJumps;
+    hit.waterBlockSteps = mr.waterBlockSteps;
+    hit.ascendRays = mr.ascendRays;
+    hit.canceledStrides = mr.canceledStrides;
+    hit.nonFiniteRays = mr.nonFiniteRays;
+    hit.exitReason = mr.exitReason;
+    hit.stallIters = mr.stallIters;
+    hit.spinSteps = mr.spinSteps;
+    hit.spinT = mr.spinT;
+    hit.spinMaxT = mr.spinMaxT;
+    hit.spinMaxSteps = mr.spinMaxSteps;
+    hit.spinOutRegion = mr.spinOutRegion;
+    hit.spinEmptySlot = mr.spinEmptySlot;
+    hit.spinHmMissing = mr.spinHmMissing;
+    hit.spinThin = mr.spinThin;
+    hit.nudgeIneffective = mr.nudgeIneffective;
+    for (int ti = 0; ti < 7; ti++) {
+        hit.tierAttempts[ti] = mr.tierAttempts[ti];
+        hit.tierFires[ti] = mr.tierFires[ti];
+        hit.tierSavedX16[ti] = mr.tierSavedX16[ti];
+    }
+#endif
+
+    hit.maskHit = waterSeen;
+    hit.maskSurf = surfY;
+    hit.waterSurfY = surfY;
+
+    if (mr.hitSomething) {
+        hit.hit = true;
+        hit.t = mr.hitDist;
+        hit.pos = ro + rd * mr.hitDist;
+        hit.normal = mr.normal;
+        hit.blockId = mr.blockId;
+        hit.face = mr.face;
+        hit.light = mr.light;
+        hit.baseColor = mr.baseColor;
+        hit.kind = mr.kind;
+        vec3 col = mr.color;
+        if (waterCol.w >= 0.0) col = sanitize(mix(col, waterCol.xyz, waterCol.w));
+        hit.color = sanitize(col);
+        hit.clipDepth = mr.clipDepth;
+        hit.waterAlpha = waterCol.w;
+        hit.waterColor = waterCol.xyz;
+        return;
+    }
+
+    // No opaque hit: water-only column (alpha 1) or sky (alpha 0).
+    if (waterCol.w >= 0.0) {
+        hit.color = sanitize(mix(voxelr_sky(rd, hit), waterCol.xyz, waterCol.w));
+        hit.clipDepth = waterDepth;
+        hit.waterAlpha = waterCol.w;
+        hit.waterColor = waterCol.xyz;
+    }
+}
+#endif
+
+#ifndef VOXELR_PROVIDES_voxelr_main
+vec4 voxelr_main(vec3 ro, vec3 rd,
+                 out float outClipDepth, out float outMaskHit, out float outMaskSurf) {
+    RayHit hit;
+    voxelr_trace(ro, rd, u_FogFar, hit);
+    float alpha = (hit.hit || hit.waterAlpha >= 0.0) ? 1.0 : 0.0;
+    // Alpha-path isolator (U): pin alpha opaque so the DLSS accumulator cannot
+    // latch a lagging transparent edge at silhouettes.
+    if (u_ForceOpaqueAlpha != 0) alpha = 1.0;
+    outClipDepth = hit.clipDepth;
+    outMaskHit = hit.maskHit;
+    outMaskSurf = hit.maskSurf;
+
+#ifdef VOXELR_PROFILE
+    {
+        uint sSteps = hit.marchSteps;
+        uint sBlock = hit.marchBlockTests;
+        uint sHit = (hit.hit || hit.waterAlpha >= 0.0) ? 1u : 0u;
+        uint sWaterSteps = hit.waterSteps;
+        uint sWaterRays = hit.waterRays;
+        uint sShades = hit.shades;
+        uint sMacroWater = hit.macro2SkyJumps;
+        uint sMacroSky = hit.macroSkyJumps;
+        uint sFineWater = hit.fineWaterJumps;
+        uint sWaterBlock = hit.waterBlockSteps;
+        uint sAscent = hit.ascendRays;
+        uint sCanceled = hit.canceledStrides;
+        uint sNonFinite = hit.nonFiniteRays;
+        // Spin forensics. rd is normalized => every stride advances t >= 1.0, so a
+        // healthy ray exits via maxDist within ~maxDist steps. exitReason 4 means
+        // this ray instead exhausted its budget: it stalled, burned maxSteps, and
+        // is about to be reported as a miss (drawn as sky).
+        uint sReason = hit.exitReason;
+        uint sSpin = (sReason == 4u) ? 1u : 0u;
+        uint sStallIters = hit.stallIters;
+        uint sStallRay = (sStallIters > 0u) ? 1u : 0u;
+        uint sSpinDescend = sSpin * ((hit.rayDir.y < -0.01) ? 1u : 0u);
+        uint sSpinAscend  = sSpin * ((hit.rayDir.y >  0.01) ? 1u : 0u);
+        uint sSpinFlat    = sSpin * ((abs(hit.rayDir.y) <= 0.01) ? 1u : 0u);
+
+        uint bin = 0u;
+        if (sSteps >= 4096u) bin = 10u;
+        else if (sSteps >= 2048u) bin = 9u;
+        else if (sSteps >= 1024u) bin = 8u;
+        else if (sSteps >= 512u) bin = 7u;
+        else if (sSteps >= 256u) bin = 6u;
+        else if (sSteps >= 128u) bin = 5u;
+        else if (sSteps >= 64u) bin = 4u;
+        else if (sSteps >= 32u) bin = 3u;
+        else if (sSteps >= 16u) bin = 2u;
+        else if (sSteps >= 1u) bin = 1u;
+
+        uint wMax = subgroupMax(sSteps);
+        uint wSum = subgroupAdd(sSteps);
+        uint wBlock = subgroupAdd(sBlock);
+        uint wHitSteps = subgroupAdd(sSteps * sHit);
+        uint wMissSteps = subgroupAdd(sSteps * (1u - sHit));
+        uint wHits = subgroupAdd(sHit);
+        uint wMisses = subgroupAdd(1u - sHit);
+        uint wWaterSteps = subgroupAdd(sWaterSteps);
+        uint wWaterRays = subgroupAdd(sWaterRays);
+        uint wShades = subgroupAdd(sShades);
+        uint wMacroWater = subgroupAdd(sMacroWater);
+        uint wMacroSky = subgroupAdd(sMacroSky);
+        uint wFineWater = subgroupAdd(sFineWater);
+        uint wWaterBlock = subgroupAdd(sWaterBlock);
+        uint wAscent = subgroupAdd(sAscent);
+        uint wCanceled = subgroupAdd(sCanceled);
+        uint wNonFinite = subgroupAdd(sNonFinite);
+        uint wReason1 = subgroupAdd(sReason == 1u ? 1u : 0u);
+        uint wReason2 = subgroupAdd(sReason == 2u ? 1u : 0u);
+        uint wReason3 = subgroupAdd(sReason == 3u ? 1u : 0u);
+        uint wReason4 = subgroupAdd(sReason == 4u ? 1u : 0u);
+        uint wReason5 = subgroupAdd(sReason == 5u ? 1u : 0u);
+        uint wStallIters = subgroupAdd(sStallIters);
+        uint wStallRays = subgroupAdd(sStallRay);
+        uint wSpin = subgroupAdd(sSpin);
+        uint wSpinSteps = subgroupAdd(sSpin * hit.spinSteps);
+        uint wSpinT = subgroupAdd(sSpin * hit.spinT);
+        uint wSpinMaxT = subgroupAdd(sSpin * hit.spinMaxT);
+        uint wSpinMaxSteps = subgroupAdd(sSpin * hit.spinMaxSteps);
+        uint wSpinOut = subgroupAdd(sSpin * hit.spinOutRegion);
+        uint wSpinEmpty = subgroupAdd(sSpin * hit.spinEmptySlot);
+        uint wSpinHmMiss = subgroupAdd(sSpin * hit.spinHmMissing);
+        uint wSpinThin = subgroupAdd(sSpin * hit.spinThin);
+        uint wNudge = subgroupAdd(hit.nudgeIneffective);
+        uint wTierAttempts[7];
+        uint wTierFires[7];
+        uint wTierSaved[7];
+        for (int ti = 0; ti < 7; ti++) {
+            wTierAttempts[ti] = subgroupAdd(hit.tierAttempts[ti]);
+            wTierFires[ti] = subgroupAdd(hit.tierFires[ti]);
+            wTierSaved[ti] = subgroupAdd(hit.tierSavedX16[ti]);
+        }
+        uint wSpinCanceled = subgroupAdd(sSpin * sCanceled);
+        uint wSpinStall = subgroupAdd(sSpin * sStallIters);
+        uint wSpinDescend = subgroupAdd(sSpinDescend);
+        uint wSpinAscend = subgroupAdd(sSpinAscend);
+        uint wSpinFlat = subgroupAdd(sSpinFlat);
+        // Where along its length a spinning ray gave up, as a fraction of maxDist.
+        // Eight independent subgroupAdds (not a sum of bin indices) so each bucket
+        // is a real ray count.
+        uint sTbin = 7u;
+        if (hit.spinMaxT > 0u) {
+            float frac = float(hit.spinT) / float(hit.spinMaxT);
+            sTbin = uint(clamp(floor(frac * 8.0), 0.0, 7.0));
+        }
+        uint wT0 = subgroupAdd(sSpin * (sTbin == 0u ? 1u : 0u));
+        uint wT1 = subgroupAdd(sSpin * (sTbin == 1u ? 1u : 0u));
+        uint wT2 = subgroupAdd(sSpin * (sTbin == 2u ? 1u : 0u));
+        uint wT3 = subgroupAdd(sSpin * (sTbin == 3u ? 1u : 0u));
+        uint wT4 = subgroupAdd(sSpin * (sTbin == 4u ? 1u : 0u));
+        uint wT5 = subgroupAdd(sSpin * (sTbin == 5u ? 1u : 0u));
+        uint wT6 = subgroupAdd(sSpin * (sTbin == 6u ? 1u : 0u));
+        uint wT7 = subgroupAdd(sSpin * (sTbin == 7u ? 1u : 0u));
+        uvec4 ballot = subgroupBallot(true);
+        uint activeLanes = bitCount(ballot.x) + bitCount(ballot.y) + bitCount(ballot.z) + bitCount(ballot.w);
+        if (subgroupElect()) {
+            atomicAdd(pRays, activeLanes);
+            atomicAdd(pSteps, wSum);
+            atomicAdd(pBlockTests, wBlock);
+            atomicAdd(pHits, wHits);
+            atomicAdd(pMisses, wMisses);
+            atomicAdd(pStepsHit, wHitSteps);
+            atomicAdd(pStepsMiss, wMissSteps);
+            atomicAdd(pExtraSteps, wMax * activeLanes - wSum);
+            atomicAdd(pWarps, 1u);
+            atomicAdd(profWaterSteps, wWaterSteps);
+            atomicAdd(profWaterRays, wWaterRays);
+            atomicAdd(profShades, wShades);
+            atomicAdd(profUpdates, wMacroWater);
+            atomicAdd(profHmReads, wMacroSky);
+            atomicAdd(profMacroReads, wFineWater);
+            atomicAdd(profBlockReads, wWaterBlock);
+            atomicAdd(profAscentRays, wAscent);
+            atomicAdd(profCanceledStrides, wCanceled);
+            atomicAdd(profNonFiniteRays, wNonFinite);
+            // Exit-reason breakdown. Must sum to exactly pRays.
+            atomicAdd(xHit, wReason1);
+            atomicAdd(xMaxDist, wReason2);
+            atomicAdd(xYBound, wReason3);
+            atomicAdd(xBudget, wReason4);
+            atomicAdd(xNonFinite, wReason5);
+            atomicAdd(stallIters, wStallIters);
+            atomicAdd(stallRays, wStallRays);
+            // Spin (budget-exhausted) population detail.
+            atomicAdd(spSteps, wSpinSteps);
+            atomicAdd(spTSum, wSpinT);
+            atomicAdd(spMaxTSum, wSpinMaxT);
+            atomicAdd(spMaxStepsSum, wSpinMaxSteps);
+            atomicAdd(spDescend, wSpinDescend);
+            atomicAdd(spAscend, wSpinAscend);
+            atomicAdd(spFlat, wSpinFlat);
+            atomicAdd(spOutRegion, wSpinOut);
+            atomicAdd(spEmptySlot, wSpinEmpty);
+            atomicAdd(spHmMissing, wSpinHmMiss);
+            atomicAdd(spCanceled, wSpinCanceled);
+            atomicAdd(spStallIters, wSpinStall);
+            atomicAdd(spThin, wSpinThin);
+            atomicAdd(nudgeIneffective, wNudge);
+            for (int ti = 0; ti < 7; ti++) {
+                atomicAdd(tierAttempts[ti], wTierAttempts[ti]);
+                atomicAdd(tierFires[ti], wTierFires[ti]);
+                atomicAdd(tierSavedX16[ti], wTierSaved[ti]);
+            }
+            atomicAdd(spTbin[0], wT0);
+            atomicAdd(spTbin[1], wT1);
+            atomicAdd(spTbin[2], wT2);
+            atomicAdd(spTbin[3], wT3);
+            atomicAdd(spTbin[4], wT4);
+            atomicAdd(spTbin[5], wT5);
+            atomicAdd(spTbin[6], wT6);
+            atomicAdd(spTbin[7], wT7);
+        }
+        atomicAdd(pHist[bin], 1u);
+    }
+#endif
+
+    return vec4(sanitize(hit.color), alpha);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Multi-pass hit-payload encoding — shared by shader "passes" and the main
+// march. The pass output "hit" image is RGBA32F with FOUR fields:
+//   .x  = hit distance t  (negative = miss)
+//   .yz = octahedral-encoded normal (see voxelr_octEncode / voxelr_octDecode)
+//   .w  = hit kind as float (0 voxel, 1 aabb, 2 tri/cross, 3 water, <0 miss)
+// Packs are free to ignore these and store their own payload in the hit image;
+// these helpers just keep the convention convenient.
+// ---------------------------------------------------------------------------
+vec2 voxelr_octEncode(vec3 n) {
+    n = normalize(n);
+    n /= (abs(n.x) + abs(n.y) + abs(n.z));
+    if (n.z >= 0.0) return n.xy;
+    return (vec2(1.0) - vec2(abs(n.y), abs(n.x))) * sign(n.xy);
+}
+
+vec3 voxelr_octDecode(vec2 f) {
+    f = f * 2.0 - 1.0;
+    vec3 n = vec3(f, 1.0 - abs(f.x) - abs(f.y));
+    if (n.z < 0.0) n.xy = (vec2(1.0) - abs(n.yx)) * sign(f);
+    return normalize(n);
+}
+
+vec4 voxelr_packHit(RayHit h) {
+    if (!h.hit) return vec4(-1.0, 0.0, 0.0, 0.0);
+    return vec4(h.t, voxelr_octEncode(h.normal), float(h.kind));
+}
+
+void voxelr_unpackHit(vec4 p, inout RayHit h) {
+    if (p.x < 0.0) { h.hit = false; return; }
+    h.hit = true;
+    h.t = p.x;
+    h.normal = voxelr_octDecode(p.yz);
+    h.kind = uint(p.w + 0.5);
+}
+
+// ===========================================================================
+// PACK HOOK DEFINITIONS ARE SPLICED HERE BY THE LOADER (Phase 2).
+// vvv PACK_HOOK_SPLICE vvv
+// ===========================================================================
+
+// ===========================================================================
+// MULTIPASS CUT POINT. A pack "pass" is its own compute program: the loader
+// splices the core up TO THIS MARKER (all helpers, uniforms, SSBO layouts and
+// the pack's own hooks), then appends the pass body and injects a pass main().
+// The host main() below is therefore NOT part of pass programs.
+// vvv PACK_PASS_SPLICE vvv
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// Main — thin host. Writes both images on every path; a pack
+// overrides voxelr_main / voxelr_trace / voxelr_sky to change rendering, or
+// overrides THIS function by defining VOXELR_PROVIDES_main (then it owns the
+// image writes and MUST write both images itself — spec §output).
+// ---------------------------------------------------------------------------
+#ifndef VOXELR_PROVIDES_main
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 screenSize = imageSize(u_ColorOutput);
+    if (pixel.x >= screenSize.x || pixel.y >= screenSize.y) return;
+
+    // DLSS expects our invocation n to sample at the center of internal pixel
+    // n, offset by u_Jitter (see §3.7), so on the DLSS path (u_WriteMotion != 0)
+    // the base is the jittered pixel center. The legacy native path keeps the
+    // original pixel-corner base, leaving the no-DLSS image unchanged.
+    #ifdef VOXELR_DLSS
+    vec2 screenPos = (u_WriteMotion != 0)
+        ? (vec2(pixel) + 0.5 + u_Jitter) / vec2(screenSize) * 2.0 - 1.0
+        : vec2(pixel) / vec2(screenSize) * 2.0 - 1.0;
+#else
+    vec2 screenPos = vec2(pixel) / vec2(screenSize) * 2.0 - 1.0;
+#endif
+    vec4 clipNear = u_InverseDirProjection * vec4(screenPos, -1.0, 1.0);
+    vec3 worldNear = clipNear.xyz / max(clipNear.w, 1e-6);
+    vec3 rayDir = normalize(worldNear);
+
+    // Per-pixel ray-direction differentials for atlas mip selection. One step
+    // in +x / +y across the same inverse direction projection the ray uses;
+    // sampleAtlasGrad() turns these into the texture gradients the compute
+    // stage cannot derive on its own (no rasterizer derivatives).
+    vec2 pxNdc = 2.0 / vec2(screenSize);
+    vec4 clipX = u_InverseDirProjection * vec4(screenPos + vec2(pxNdc.x, 0.0), -1.0, 1.0);
+    vec4 clipY = u_InverseDirProjection * vec4(screenPos + vec2(0.0, pxNdc.y), -1.0, 1.0);
+    g_AtlasDdx = normalize(clipX.xyz / max(clipX.w, 1e-6)) - rayDir;
+    g_AtlasDdy = normalize(clipY.xyz / max(clipY.w, 1e-6)) - rayDir;
+
+    float clipDepth = 1.0;
+    float maskHit = 0.0;
+    float maskSurf = -1e6;
+    vec4 color = voxelr_main(u_CameraPos, rayDir, clipDepth, maskHit, maskSurf);
+
+    imageStore(u_ColorOutput, pixel, color);
+    imageStore(u_DepthOutput, pixel, vec4(clipDepth, 0.0, 0.0, 0.0));
+
+    // DLSS motion vectors: reproject the shaded surface point into last frame's
+    // screen space and emit the delta in pixels. Both terms use the UNJITTERED
+    // pixel position so the per-frame temporal jitter is not folded into the
+    // motion — DLSS receives the jitter separately and expects jitteredMV =
+    // false (see dxvk-remix rtx_ngx_wrapper.cpp). Sky pixels (clipDepth == 1, no
+    // finite surface) get zero motion.
+    // Convention (NVIDIA DLSS Programming Guide §3.6.1): MV = previous - current,
+    // in render-resolution pixels, y-down.
+    #ifdef VOXELR_DLSS
+    if (u_WriteMotion != 0) {
+        vec2 mv = vec2(0.0);
+        if (clipDepth < 0.999999) {
+            // Unjittered ray position in NDC (the pixel-center position the ray
+            // would use with u_Jitter == 0).
+            vec2 curNdc = (vec2(pixel) + 0.5) / vec2(screenSize) * 2.0 - 1.0;
+            // Single pre-computed clip -> previous-clip matrix (see the uniform
+            // comment). This replaces the old
+            //     worldH = u_InverseViewProjection * ndc; prevClip = u_PrevViewProjection * worldPos
+            // round-trip, whose float32 cancellation at ~300-unit world coords
+            // left a ~0.05-0.8 px residual that varied with the jittered hit
+            // depth — the source of the static smear/shake even though
+            // prevVP == VP.
+            vec4 clipPos = vec4(curNdc, clipDepth * 2.0 - 1.0, 1.0);
+            vec4 prevClip = u_ClipToPrevClip * clipPos;
+            if (abs(prevClip.w) > 1e-6) {
+                vec2 prevNdc = prevClip.xy / prevClip.w;
+                // NDC -> DLSS render-pixel delta. u_MvSign is (1,1) by default.
+                mv = (prevNdc - curNdc) * vec2(0.5, 0.5) * vec2(screenSize) * u_MvSign;
+            }
+        }
+        imageStore(u_MotionOutput, pixel, vec4(mv, 0.0, 0.0));
+    }
+#endif
+
+    // DLSS Ray Reconstruction G-buffer. Only on the RR path (u_WriteGBuffer).    // Re-trace the primary ray to recover the surface payload voxelr_main keeps
+    // internal (pos / world normal / unlit albedo) and derive a linear
+    // view-space depth. The core march is flat-shaded (colour = albedo * light),
+    // so the unlit baseColor is exactly the demodulation albedo RR wants.
+    #ifdef VOXELR_DLSS
+    if (u_WriteGBuffer != 0) {
+        RayHit gh;
+        // Same reach as voxelr_main (u_FogFar) so the G-buffer depths/normals
+        // line up exactly with the shaded colour.
+        voxelr_trace(u_CameraPos, rayDir, u_FogFar, gh);
+        // Sky / no-geometry pixels: RR demodulates the colour by this albedo and
+        // then re-modulates, so feeding the sky colour here makes RR treat the
+        // background as a re-lightable surface (and, with a pack that composites
+        // volumetric scatter over the sky, amplifies it: demod = colour / sky).
+        // A white albedo makes demodulation a no-op — RR denoises and passes
+        // through exactly what was rendered for that sky pixel. Opaque hits keep
+        // their unlit base albedo (the core march is flat colour = albedo*light).
+        vec3 albedo = gh.hit ? gh.baseColor : vec3(1.0);
+        vec3 nrm = (gh.hit && length(gh.normal) > 1e-5) ? normalize(gh.normal)
+                                                        : vec3(0.0, 1.0, 0.0);
+        float linDepth = u_FogFar;
+        if (gh.hit) {
+            vec4 vpos = u_ViewMatrix * vec4(gh.pos, 1.0);
+            linDepth = max(1e-4, -vpos.z);
+        }
+        imageStore(u_DiffuseOutput, pixel, vec4(albedo, 1.0));
+        imageStore(u_SpecularOutput, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        // World normal in xyz (raw, -1..1); roughness packed in .w. The core is
+        // matte, so roughness = 1.
+        imageStore(u_NormalRoughOutput, pixel, vec4(nrm, 1.0));
+        imageStore(u_LinearDepthOutput, pixel, vec4(linDepth, 0.0, 0.0, 0.0));
+    }
+#endif
+}
+#endif

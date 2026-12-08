@@ -1,0 +1,149 @@
+// ============================================================================
+// Aetheria 03-sky — voxelr_sky override.
+// Full day/night cycle with analytic sun/moon/stars, sunset/sunrise bands,
+// storm overcast, and a night sky with proper color temperature.
+//
+// The sky is the BACKDROP for everything else: clouds paint over it,
+// water reflects it, fog fades toward it. Getting this right matters.
+// ============================================================================
+
+#define VOXELR_PROVIDES_voxelr_sky
+
+vec3 voxelr_sky(vec3 rd, RayHit hit) {
+    vec3 sun  = normalize(u_SunDir);
+    vec3 moon = normalize(u_MoonDir);
+
+    // --- Day/night blend factor ---
+    float dayMix = smoothstep(-0.08, 0.20, sun.y);
+    float up = clamp(rd.y, 0.0, 1.0);
+
+    // --- A) Base gradient: zenith → horizon ---
+    vec3 zen = mix(SKY_ZENITH_NIGHT, SKY_ZENITH_DAY, dayMix);
+    vec3 hz  = mix(SKY_HORIZ_NIGHT, SKY_HORIZ_DAY, dayMix);
+
+    // Night: push zenith toward cooler blue for depth
+    zen = mix(zen, zen * vec3(0.82, 0.88, 1.18), (1.0 - dayMix) * 0.35);
+
+    // Non-linear gradient: sky darkens faster near horizon
+    vec3 sky = mix(hz, zen, pow(up, 0.58));
+
+    // Subtle warm haze band near the horizon during day
+    float hazeRing = exp(-pow(up / 0.12, 2.0)) * dayMix;
+    sky += vec3(0.75, 0.70, 0.60) * hazeRing * SKY_HORIZON_HAZE;
+
+    float sd = dot(rd, sun);
+
+    // --- Sunset/sunrise bands (warm + cool layers) ---
+    if (sd > 0.0) {
+        float lowness = 1.0 - smoothstep(0.0, 0.24, sun.y);
+
+        // Warm orange-amber band close to sun
+        float warmBand = pow(max(sd, 0.0), SKY_SUNSET_POWER) * lowness * 1.6;
+        sky += SKY_SUNSET_WARM * warmBand;
+
+        // Higher magenta/rose band above the warm one
+        float coolBand = pow(max(sd, 0.0), SKY_SUNSET_POWER * 0.6) * lowness * 0.65;
+        float upperMask = smoothstep(0.0, 0.30, rd.y) * (1.0 - smoothstep(0.30, 0.65, rd.y));
+        sky += SKY_SUNSET_COOL * coolBand * upperMask;
+    }
+
+    // Opposite-side twilight (earth shadow): faint blue-purple band
+    if (sd < -0.2) {
+        float lowness = 1.0 - smoothstep(0.0, 0.20, sun.y);
+        float antiSun = pow(clamp(-sd, 0.0, 1.0), 2.0) * lowness;
+        float lowBand = exp(-pow((rd.y - 0.08) / 0.18, 2.0));
+        sky += vec3(0.18, 0.12, 0.32) * antiSun * lowBand * 0.45;
+    }
+
+    // --- B) SUN disc + corona + anamorphic streak ---
+    if (dayMix > 0.01 && sd > SUN_GATE) {
+        // Sun color shifts from white-gold at noon to deep amber at sunset
+        float lowSunWarm = 1.0 - smoothstep(0.04, 0.48, sun.y);
+        vec3 sunCol = mix(vec3(1.0, 0.94, 0.72), vec3(1.0, 0.50, 0.22), lowSunWarm);
+
+        // Razor-sharp disc with soft corona edge
+        float disc = smoothstep(SUN_DISC_COS_OUTER, SUN_DISC_COS_INNER, sd);
+        disc = pow(disc, 2.5);
+        float dv = clamp(dayMix * 1.8, 0.0, 1.0);
+
+        // Bright core (will be tonemapped later)
+        sky += vec3(1.0, 0.98, 0.94) * disc * 3.8 * dv;
+
+        // Wide warm halo / corona glow
+        sky += sunCol * pow(max(sd, 0.0), SUN_HALO_POWER) * 0.34 * dv;
+
+        // Tighter inner bloom
+        sky += sunCol * pow(max(sd, 0.0), SUN_HALO_POWER * 3.5) * 0.20 * dv;
+
+        // Anamorphic horizontal streak (vertical squeeze → horizontal elongation)
+        vec3 sr = normalize(vec3(rd.x, rd.y * SUN_STREAK_SQUEEZE, rd.z));
+        float streak = pow(max(dot(sr, sun), 0.0), SUN_STREAK_POWER) * 0.20;
+        sky += sunCol * streak * dv;
+
+        // Eye adaptation: when looking close to the sun, slightly wash out the sky
+        float glare = pow(max(sd, 0.0), 8.0) * 0.05 * dv;
+        sky += vec3(1.0, 0.96, 0.88) * glare;
+    }
+
+    // --- C) MOON disc + crescent + cool glow ---
+    float mD = dot(rd, moon);
+    float mShape = clamp((mD - MOON_DISC_COS) / (1.0 - MOON_DISC_COS), 0.0, 1.0);
+    if (mShape > 0.0) {
+        // Crescent: occlude part of the moon by a shifted "sun" disc
+        float sunOcclusion = smoothstep(0.9993, 0.9998, dot(rd, sun));
+        float crescent = max(mShape - sunOcclusion * 0.65, 0.0);
+
+        // Cool silver-blue glow halo
+        float mGlow = pow(max(mD, 0.0), MOON_GLOW_POWER) * 0.06;
+        vec3 mCol = vec3(0.90, 0.93, 0.98);
+
+        sky += mCol * (crescent * 1.6 + mGlow) * (1.0 - dayMix);
+    }
+
+    // --- D) STARS ---
+    float night = 1.0 - smoothstep(0.0, 0.07, sun.y);
+    float horizFade = smoothstep(-0.06, 0.20, rd.y);  // fade near horizon
+    float rainDim = 1.0 - u_RainFactor * 0.88;
+    float moonMask = 1.0 - mShape;  // occlude stars under the moon
+
+    // Slight color variation: mostly white with occasional warm/cool stars
+    float starHash = hash13(normalize(rd) * STAR_GRID_SCALE);
+    vec3 starColor = mix(vec3(0.85, 0.90, 1.0),
+                         mix(vec3(1.0, 0.88, 0.75), vec3(0.78, 0.88, 1.0), starHash),
+                         0.35);
+    sky += starColor * hashStars(rd) * night * horizFade * rainDim * moonMask;
+
+    // --- E) AURORA BOREALIS (Northern Lights) ---
+    if (night > 0.08 && rd.y > 0.05 && rd.y < 0.75) {
+        // Project ray onto high atmospheric ribbon plane
+        vec2 auv = rd.xz / (rd.y + 0.06);
+        float northMask = smoothstep(0.4, -0.3, rd.z); // strongest in northern sky
+        float heightMask = smoothstep(0.05, 0.25, rd.y) * (1.0 - smoothstep(0.45, 0.75, rd.y));
+
+        // Animated ribbon curtains with folds and vertical rays
+        float timeCoord = u_Time * AURORA_SPEED;
+        float fold = sin(auv.x * 0.75 + sin(auv.y * 1.2 + timeCoord * 0.8) * 1.5) * 0.5 + 0.5;
+        float rays = vnoise2(vec2(auv.x * 5.5 + timeCoord * 0.3, auv.y * 0.8));
+
+        // Ribbon intensity
+        float ribbon = pow(fold * rays, 2.2) * 2.8;
+
+        // Two-tone celestial gradient: soft forest emerald base -> deep violet top
+        vec3 auroraGreen  = vec3(0.04, 0.45, 0.28);
+        vec3 auroraPurple = vec3(0.32, 0.12, 0.42);
+        float colorBand = smoothstep(0.12, 0.48, rd.y);
+        vec3 auroraColor = mix(auroraGreen, auroraPurple, colorBand);
+
+        sky += auroraColor * ribbon * night * northMask * heightMask * 0.35 * rainDim;
+    }
+
+    // --- Storm overcast ---
+    if (u_Weather > 0) {
+        float overcast = u_RainFactor * (u_Weather == 2 ? 0.62 : 0.44);
+        vec3 stormGrey = vec3(0.28, 0.30, 0.33) * mix(0.12, 1.0, dayMix);
+        sky = mix(sky, stormGrey, overcast);
+    }
+
+    return sky;
+}
+

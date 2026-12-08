@@ -1,0 +1,69 @@
+// ============================================================================
+// Aetheria waterRefl — ¼-res water-reflection PASS.
+//
+// Casts the full aetheria reflection ray ONCE per coarse cell (terrain / player
+// figure / sky+clouds, via aetheriaReflectionColor in 06-water-surface.comp).
+// The full-res march then reconstructs it with aetheriaPassReflection: a 3×3
+// tap of this buffer, jittered by the fine wave normal and weighted by
+// wave-tilt similarity, so the low-res reflection reads as naturally diffused
+// water instead of a hard upscale.
+//
+// The host injects our main() — we only provide voxelr_pass(ivec2, vec3, inout
+// RayHit). Hit payload written per cell (rasterized by u_PassHit):
+//   .x  = t ≥ 0  ⇒ this coarse cell's ray saw water surface
+//   .yz = octahedral smooth-wave normal (drives the tilt-similarity weight)
+//   .w  = kind: 3 = water, 4 = water whose reflection hit the player figure
+// Color (u_PassColor) = the shaded reflection, linear HDR (pre-tonemap).
+// ============================================================================
+
+vec4 voxelr_pass(ivec2 pixel, vec3 rayDir, inout RayHit hit) {
+    vec3 ro = u_CameraPos;
+
+    // Camera under water: the surface is behind us, no reflection to store.
+    if (u_Underwater != 0) {
+        hit.hit = false;
+        hit.t = -1.0;
+        return vec4(0.0);
+    }
+
+    // Primary (coarse) trace to locate this cell's water surface.
+    RayHit phit;
+    voxelr_trace(ro, rayDir, u_FogFar, phit);
+
+    // Only cells that actually saw water get a reflection payload.
+    if (phit.waterAlpha < 0.0 || abs(rayDir.y) < 1e-5) {
+        hit.hit = false;
+        hit.t = -1.0;
+        return vec4(0.0);
+    }
+
+    // Same surface math as applyWaterSurface: ray / Gerstner-water-plane hit.
+    float tSurf = (phit.waterSurfY - ro.y) / rayDir.y;
+    if (tSurf <= 0.0 || (phit.hit && tSurf >= phit.t)) {
+        hit.hit = false;
+        hit.t = -1.0;
+        return vec4(0.0);
+    }
+
+    vec3 surfPos = ro + rayDir * tSurf;
+    float camDist = length(surfPos - ro);
+
+    vec3 nDetail = aetheriaWaterNormal(surfPos.xz, camDist);
+    vec3 nSmooth = aetheriaSmoothSwellNormal(surfPos.xz, camDist);
+    nSmooth = mix(nSmooth, vec3(0.0, 1.0, 0.0), 0.15); // extra smother for the coarse grid
+
+    vec3 sun  = normalize(u_SunDir);
+    float dayMix = smoothstep(-0.06, 0.18, sun.y);
+
+    bool reflPlayer = false;
+    vec3 reflected = aetheriaReflectionColor(
+        surfPos + vec3(0.0, 0.14, 0.0), reflect(rayDir, nSmooth), rayDir, sun, dayMix,
+        reflPlayer);
+
+    // Payload for the full-res sampler (see header note).
+    hit.hit = true;
+    hit.t = tSurf;
+    hit.normal = nSmooth;
+    hit.kind = reflPlayer ? 4u : 3u;
+    return sanitize(vec4(reflected, 1.0));
+}

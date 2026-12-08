@@ -1,0 +1,85 @@
+// ============================================================================
+// Aetheria 08-shading — Lighting & Shading Engine.
+// Physically-inspired terrain and block illumination:
+//
+// 1. Foundation: Uses hit.light directly (eliminates the broken 24-block sphere
+//    and boundary black-cell artifacts)
+// 2. Solar directional illumination with golden-hour temperature shifts
+// 3. Cool midnight silver lunar directional fill
+// 4. Smooth volumetric cloud shadow integration
+// 5. Foliage wind sway & Backlit Leaf Subsurface Scattering (SSS)
+// ============================================================================
+
+#define VOXELR_PROVIDES_voxelr_light
+
+// Default hook compatibility implementation
+vec3 voxelr_light(uint blockId, uint face, vec3 pos) {
+    ivec3 cell = ivec3(floor(pos));
+    return readFaceLight(cell, face);
+}
+
+// Terrain and block shading function (called from 10-main and water reflection)
+vec3 aetheriaShadeHit(RayHit hit) {
+    // Start with the engine's core smooth/flat voxel light
+    vec3 baseLight = hit.light;
+
+    vec3 sun  = normalize(u_SunDir);
+    vec3 moon = normalize(u_MoonDir);
+    float dayMix = smoothstep(-0.06, 0.18, sun.y);
+    vec3 fn = hit.normal;
+
+    // --- 1. Solar directional illumination ---
+    if (dayMix > 0.001) {
+        float lowSun = 1.0 - smoothstep(0.04, 0.50, sun.y);
+        vec3 sunColor = mix(vec3(1.0, 0.96, 0.90), vec3(1.0, 0.52, 0.20), lowSun);
+
+        float ndlSun = clamp(dot(fn, sun), 0.0, 1.0);
+        float rainDim = 1.0 - u_RainFactor * 0.65;
+        baseLight += sunColor * ndlSun * dayMix * 0.42 * rainDim;
+    }
+
+    // --- 2. Lunar directional fill ---
+    float night = 1.0 - dayMix;
+    if (night > 0.001) {
+        vec3 moonColor = vec3(0.55, 0.68, 0.95);
+        float ndlMoon = clamp(dot(fn, moon), 0.0, 1.0);
+        baseLight += moonColor * ndlMoon * night * 0.18;
+    }
+
+    // --- 3. Cloud + canopy shadows on terrain (dappled stepping light) ---
+    if (sun.y > 0.02) {
+        float shade = 1.0;
+        shade *= (1.0 - cloudShadowAt(hit.pos, sun) * dayMix * 0.60);
+
+        // Canopy dapple: bright patches where sunlight passes leaf gaps.
+        float canLen = max(104.0 - hit.pos.y, 0.0) / max(sun.y, 0.05);
+        if (canLen > 0.0 && canLen < 130.0) {
+            float cShade = clamp(canopyOcclusion(hit.pos + sun * canLen) * 1.6, 0.0, 1.0);
+            shade *= (1.0 - cShade * dayMix * 0.80);
+        }
+        baseLight *= shade;
+    }
+
+    // --- 4. Foliage static shading (waving disabled: it only modulated light,
+    // never moved geometry — looked like flicker, not wind) ---
+    if (tintType[hit.blockId & 65535u] == 2u) {
+        ivec3 cell = ivec3(floor(hit.pos - hit.normal * 0.1));
+
+        // --- Foliage Subsurface Scattering (Backlit Translucency) ---
+        if (dayMix > 0.001) {
+            float lowSun = 1.0 - smoothstep(0.04, 0.50, sun.y);
+            vec3 sssTint = mix(FOLIAGE_SSS_COLOR, vec3(1.0, 0.72, 0.18), lowSun);
+
+            // Sunlight entering the back of the leaf face
+            float backlight = pow(max(dot(-fn, sun), 0.0), 1.5);
+            float leafGlow = (backlight * 0.70 + 0.30) * dayMix;
+
+            float rainDim = 1.0 - u_RainFactor * 0.75;
+            vec3 sssLight = sssTint * leafGlow * FOLIAGE_SSS_STRENGTH * rainDim;
+
+            baseLight += sssLight;
+        }
+    }
+
+    return sanitize(hit.baseColor * clamp(baseLight, 0.0, 2.2));
+}

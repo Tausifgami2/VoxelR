@@ -1,0 +1,10 @@
+{
+  "name": "material test",
+  "description": "Material test - a study pack for the VoxelR material API and custom reflections. Study material, not for normal play; expect glitches and missing features.",
+  "api": 1,
+  "overrides": ["voxelr_main"],
+  "features": [],
+  "files": [
+    { "path": "main.comp", "target": "hooks" }
+  ]
+}

@@ -1,0 +1,15 @@
+.gradle/
+build/
+*.zip
+# Shader-pack archives are intentionally committed despite *.zip
+!shaderpacks/*.zip
+*.jar
+# The Gradle wrapper jar is normally committed even though *.jar is ignored
+!gradle/wrapper/gradle-wrapper.jar
+run/
+
+# NVIDIA SDK / reference code - never commit or ship
+perf-sdk/
+native/.vendor/
+native/out/
+native/ref/

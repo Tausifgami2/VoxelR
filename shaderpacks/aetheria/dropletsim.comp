@@ -1,0 +1,60 @@
+// passes/dropletsim.comp — global glass-wetness accumulator + rain-touch gate.
+// The droplet LOOK no longer lives here — it is built procedurally, per pixel,
+// in passes/dropletrefract.comp using the "stick-then-slide" raindrop
+// technique. This pass keeps two persistent numbers for the whole screen:
+// how wet the glass is right now (fog film / droplet density), and whether
+// rain can actually REACH the camera this frame.
+//
+//     .r wet  — 0 (bone dry) .. ~1.3 (soaked). Rises while it rains, bleeds
+//               off slowly when it stops, so the windshield fog lingers a few
+//               seconds after the last drop instead of vanishing instantly.
+//     .g open — 1 = rain touches the player (glass gets wet), 0 = under solid
+//               cover (roof, ceiling, cave, room) so the glass stays dry.
+//     .a time — last-update stamp for a safe per-frame dt.
+//
+// Every texel stores the same value (no neighbours, no spatial pattern), so
+// this is trivially stable and just needs the host's double-buffered
+// u_PassSelf snapshot to persist its value across frames.
+//
+// The rain-touch probe is a DUAL-direction ray cast from the eye, spanning
+// the whole placement range (PROBE_HEIGHT = up to the build limit):
+//     fire one ray straight up and one straight down along world Y.
+//     On open terrain exactly ONE of them hits — the ground below.
+//     If BOTH hit, there is structure directly above AND below (roof,
+//     ceiling, cave, room), so no rain can reach this glass.
+//     open = !(upHit.hit && dnHit.hit) is SIGN-AGNOSTIC: it works no matter
+//     whether the engine's +Y is up or down, and it sees a ceiling any
+//     height below the build limit — not just the 6 blocks above the eye.
+
+const float PROBE_HEIGHT = 320.0;   // build limit Y; also covers Y -64..320
+
+vec4 voxelr_pass(ivec2 pixel, vec3 rayDir, inout RayHit hit) {
+    ivec2 sz = imageSize(u_PassColor);
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(sz);
+
+    vec4 prev = texture(u_PassSelf, uv);
+    float dt = (prev.a <= 0.0) ? 0.0 : clamp(u_Time - prev.a, 0.0, 0.1);
+
+    float wet = prev.r;
+    float rf = clamp(u_RainFactor, 0.0, 1.0);
+
+    // rise ~0.55/s in the rain; soak off ~0.30/s once it stops
+    wet += dt * (rf * 0.55 - wet * 0.30);
+    wet = clamp(wet, 0.0, 1.3);
+
+    // Re-probe cover at most ~4x/second; meters are what matter, not frames.
+    // Probe distance spans the whole placement range (up to the build limit at
+    // Y 320), so a ceiling 100 blocks up still counts as cover, and straight
+    // up through 256 blocks of sky is cheap: voxelr_trace jumps empty columns
+    // via the same heightmap early-outs and breaks at the world top.
+    float open = prev.g;
+    if (dt > 0.0 && u_Time - prev.a > 0.25) {
+        RayHit upHit;
+        voxelr_trace(u_CameraPos, vec3(0.0, 1.0, 0.0), PROBE_HEIGHT, upHit);
+        RayHit dnHit;
+        voxelr_trace(u_CameraPos, vec3(0.0, -1.0, 0.0), PROBE_HEIGHT, dnHit);
+        open = (upHit.hit && dnHit.hit) ? 0.0 : 1.0;
+    }
+
+    return vec4(wet, open, 0.0, u_Time);
+}

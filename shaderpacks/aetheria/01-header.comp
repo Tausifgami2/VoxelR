@@ -1,0 +1,231 @@
+// ============================================================================
+// Aetheria 01-header — spliced at PACK_HEADER_SPLICE (before guarded defaults).
+// Pack uniforms, buf_BlockEmission binding, and ALL tuning constants.
+//
+// Design: every magic number lives here as a named const so the user can
+// hot-edit values, hit P → Apply, and see the result — no game restart.
+// ============================================================================
+
+// --- Pack uniforms (host sets these each frame; GLSL defaults to 0 if absent) -
+uniform vec3  u_SunDir;              // normalized sun world direction
+uniform vec3  u_MoonDir;             // normalized moon world direction
+uniform float u_Time;                // elapsed world time (seconds)
+uniform int   u_Weather;             // 0=clear 1=rain 2=thunder
+uniform float u_RainFactor;          // 0..1 rain intensity blend
+uniform float u_Wetness;             // 0..1 surface wetness (persists after rain)
+uniform int   u_Underwater;          // 0/1 camera submerged flag
+uniform float u_SurfaceBreakAge;     // seconds since leaving water (0 or 999)
+layout(binding = 9) uniform usamplerBuffer buf_BlockEmission;
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// A) DAY / NIGHT SKY
+// ═══════════════════════════════════════════════════════════════════════════════
+const vec3  SKY_ZENITH_DAY     = vec3(0.18, 0.40, 0.82);   // rich cobalt zenith
+const vec3  SKY_ZENITH_NIGHT   = vec3(0.008, 0.012, 0.038);// deep indigo
+const vec3  SKY_HORIZ_DAY      = vec3(0.68, 0.78, 0.92);   // pale periwinkle
+const vec3  SKY_HORIZ_NIGHT    = vec3(0.012, 0.032, 0.068);// dark navy horizon
+const vec3  SKY_SUNSET_WARM    = vec3(1.0, 0.38, 0.10);    // deep amber sunset band
+const vec3  SKY_SUNSET_COOL    = vec3(0.92, 0.28, 0.48);   // magenta upper sunset
+const float SKY_SUNSET_POWER   = 3.8;                       // band sharpness
+const float SKY_HORIZON_HAZE   = 0.18;                      // subtle warm haze near horizon
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// B) SUN DISC + CORONA
+// ═══════════════════════════════════════════════════════════════════════════════
+const float SUN_DISC_COS_INNER = 0.99988;  // ~0.45° — razor-sharp core
+const float SUN_DISC_COS_OUTER = 0.99965;  // soft corona edge
+const float SUN_HALO_POWER     = 3.2;       // wide warm halo falloff
+const float SUN_STREAK_POWER   = 18.0;      // anamorphic streak tightness
+const float SUN_STREAK_SQUEEZE = 0.18;      // vertical squash for streak
+const float SUN_GATE           = 0.12;       // min dot(rd,sun) to compute effects
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// C) MOON
+// ═══════════════════════════════════════════════════════════════════════════════
+const float MOON_DISC_COS      = 0.9996;    // crisp disc gate
+const float MOON_GLOW_POWER    = 16.0;      // faint cool halo falloff
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// D) STARS
+// ═══════════════════════════════════════════════════════════════════════════════
+const float STAR_GRID_SCALE    = 180.0;      // higher = more stars
+const float STAR_THRESHOLD     = 0.9990;     // hash cutoff for star placement
+const float STAR_TWINKLE_SPEED = 2.4;        // twinkling frequency
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// E) VOLUMETRIC CLOUDS — cheap+fluffy: warped 2D base field, remapped puffs,
+//    edge erosion, HG dual-lobe + Beer + powder + gradient lighting.
+// ═══════════════════════════════════════════════════════════════════════════════
+const float CLOUD_BASE         = 168.0;      // flat cumulus base (world Y)
+const float CLOUD_THICKNESS    = 58.0;       // vertical cloud extent
+const float CLOUD_TOP          = CLOUD_BASE + CLOUD_THICKNESS;
+const float CLOUD_COVER        = 0.52;       // base coverage (0=clear, 1=overcast)
+const float CLOUD_WIND         = 2.6;        // drift speed — blocks·freq into noise space (~old pack rate)
+const int   CLOUD_STEPS        = 8;          // march steps for density (quality)
+const float CLOUD_FREQ         = 0.010;      // 2D base-field frequency (~cell size 1/f)
+const vec2  CLOUD_FIELD_SEED   = vec2(0.0, 0.0);    // base-field offset
+const vec2  CLOUD_WARP_SEED    = vec2(17.3, 71.9);  // warp-field offset
+const float CLOUD_WARP_AMT     = 1.6;        // domain-warp organicity
+const float CLOUD_SHAPE_AMOUNT = 0.60;       // remap crispness: higher = discrete puffs
+const float CLOUD_DETAIL_FREQ  = 0.045;      // 3D rim-detail noise frequency
+const float CLOUD_DETAIL_STR   = 1.2;        // edge erosion strength (wisps)
+const float CLOUD_OPTICAL      = 0.055;      // per-block extinction (opacity)
+const float CLOUD_AMBIENT_FLOOR= 0.22;       // min light reaching dark cores
+const float CLOUD_SUN_SHADE    = 0.28;       // min direct-light inside puffs
+const float CLOUD_ABSORB       = 1.5;        // sun-path Beer absorption
+const float CLOUD_POWDER_K     = 2.0;        // powder-effect opacity curve
+const float CLOUD_POWDER_BOOST = 0.35;       // rim / silver-lining brightening
+const float CLOUD_GRADIENT_STR = 2.0;        // volumetric front-face sheen
+const float CLOUD_NIGHT_FLOOR  = 0.045;      // faint moon-lit ambient (no sun glow at night)
+const float CLOUD_DETAIL_FAR0  = 700.0;      // dist where fine detail starts fading (anti-jitter)
+const float CLOUD_DETAIL_FAR1  = 1500.0;     // dist where far clouds are fully smoothed out
+const float CLOUD_HG_FWD       = 0.42;       // HG forward lobe (bright toward sun)
+const float CLOUD_HG_BACK      = 0.18;       // HG backward lobe (halo opposite sun)
+const float CLOUD_HG_MIX       = 0.55;       // blend of the backward lobe
+const float CLOUD_TERRAIN_SHADOW_RANGE = 160.0; // max dist for ground shadow probe
+const float CLOUD_TERRAIN_SHADOW_STR   = 0.85;   // ground-shadow darkening
+const float CLOUD_SHADOW_HEIGHT = 0.42;      // height fraction sampled for ground shadow
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// F) ATMOSPHERIC FOG
+// ═══════════════════════════════════════════════════════════════════════════════
+const float FOG_HEIGHT_FALLOFF = 0.038;      // exponential height decay
+const float FOG_DENSITY_BASE   = 0.011;      // base fog density
+const float FOG_WISP_SCALE     = 0.042;      // wisp noise frequency
+const float FOG_WISP_SPEED     = 0.28;       // wisp drift speed
+const vec3  FOG_DAY_WARM       = vec3(0.72, 0.74, 0.70);  // warm near-camera haze
+const vec3  FOG_DAY_COOL       = vec3(0.58, 0.68, 0.82);  // cool distant haze
+const vec3  FOG_NIGHT          = vec3(0.028, 0.038, 0.058);// dark blue night fog
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// G) GOD RAYS
+// ═══════════════════════════════════════════════════════════════════════════════
+const int   GODRAY_NEAR_STEPS  = 6;          // canopy samples (near field)
+const int   GODRAY_FAR_STEPS   = 4;          // cloud-bank samples (far field)
+const float GODRAY_STRENGTH    = 0.50;       // overall beam intensity
+const float GODRAY_NEAR_RANGE  = 80.0;       // near band max distance
+const float GODRAY_SUN_GATE    = 0.15;       // min dot(rd,sun) for beam
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// H) WATER — GERSTNER WAVE SYSTEM (dispersion + steepness budget)
+// ═══════════════════════════════════════════════════════════════════════════════
+// 6-octave Gerstner wave trains. Frequencies are wavelengths crew 1/freq; phase
+// speed follows the deep-water DISPERSION relation ω = √(g·k) (k = 2π·freq) so
+// long swells travel faster than short chop — the #1 fix for "wave pool" water.
+const int   GERSTNER_OCTAVES   = 6;
+
+// Per-octave data: wave number k = 2π·GW_FREQ, steepness S = amplitude·k.
+// Amplitudes are steepness-budgeted (ΣS stays < 1 → sharp crests, no folds).
+const float GW_AMP[6]   = float[6](0.28,  0.14,  0.08,  0.045,  0.045,  0.030);
+const float GW_FREQ[6]  = float[6](0.038, 0.072, 0.135, 0.248,  0.461,  0.870);
+const float GW_STEEP[6] = float[6](0.42,  0.48,  0.52,  0.55,   0.62,   0.68);
+const float GW_SPEED[6] = float[6](1.8,   1.4,   1.1,   0.85,   0.65,   0.48);
+// Direction angles (radians) — irrational-ish to break periodicity
+const float GW_DIR[6]   = float[6](0.0, 1.1781, 2.618, 0.7854, 3.927, 5.236);
+
+const float WATER_FRESNEL_F0   = 0.02;       // real water IOR 1.33 → F0 ≈ 0.02
+const float WATER_REFL_DIST    = 0.70;       // reflected trace max dist (fraction of fogFar)
+const float WATER_SKY_GATE     = 0.06;       // up threshold to shortcut sky reflection
+const float WATER_WIND_ENERGY  = 0.18;       // dispersion time scale (keeps ≈ original drift)
+
+// Real-world greenish-teal body colour, not transparent
+const vec3  WATER_SHALLOW_COL  = vec3(0.10, 0.55, 0.40);  // bright jade-turquoise
+const vec3  WATER_DEEP_COL     = vec3(0.018, 0.072, 0.065);// dark ocean green
+const float WATER_DEPTH_RANGE  = 16.0;       // blocks to full deep tint
+const vec3  WATER_SSS_TINT     = vec3(0.20, 0.68, 0.46);  // subsurface scatter color on wave faces
+const float WATER_SSS_STRENGTH = 0.30;       // subsurface scatter intensity
+
+const float WATER_GLITTER_POW  = 280.0;      // sun glitter specular sharpness
+const float WATER_CAUSTIC_STR  = 0.75;       // caustic brightness on underwater floors
+
+// Crest / trough contrast + foam (thickness-based scattering & whitecaps)
+const float WATER_CREST_LIGHT     = 0.30;    // crest brightening (thin → transparent)
+const float WATER_TROUGH_DARK     = 0.22;    // trough darkening (thick → deep tint)
+const float WATER_FOAM_SCALE      = 0.10;    // foam breakup noise frequency
+const float WATER_FOAM_WIND       = 0.55;    // wind/whitecap foam strength (rain scales it)
+const float WATER_FOAM_SHORE      = 1.6;     // shoreline foam depth falloff
+const float WATER_FOAM_SHORE_STR  = 0.75;    // shoreline foam strength
+const float WATER_FOAM_STRENGTH   = 0.85;    // foam blend amount
+
+// Underwater extinction (surface-clear, deep-murk)
+const float WATER_EXTINCT_DIST   = 0.065;    // underwater murk extinction per block
+
+// ¼-res multi-pass water reflections. When this pass is enabled the host
+// compiles waterRefl.comp at ¼ window res and feeds its color buffer here —
+// aetheriaPassReflection (06) reconstructs a natural, wave-blurred reflection
+// from the coarse cells instead of tracing every full-res water pixel.
+// The declared-but-unset uniform rule lets us drop the whole feature by simply
+// removing the pass from manifest.json.
+#ifdef VOXELR_PASS_waterRefl
+uniform sampler2D u_PassColor_waterRefl;    // RGBA16F reflected color (¼ res)
+uniform sampler2D u_PassHit_waterRefl;      // .x=t≥0 valid · .yz=oct smooth normal
+#endif
+const float WATER_REFL_BLUR   = 1.2;        // sample spread in ¼-res texels (±1 tap)
+const float WATER_REFL_EDGE   = 1.6;        // center-tap bias (keeps waves coherent)
+
+// Large-scale swell envelope noise (organic variation overlay on Gerstner)
+const float WATER_SWELL_SCALE  = 550.0;      // large noise field size
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// I) UNDERWATER
+// ═══════════════════════════════════════════════════════════════════════════════
+const vec3  UW_DEEP_COL        = vec3(0.015, 0.085, 0.095);// deep murky teal
+const vec3  UW_SHALLOW_COL     = vec3(0.08,  0.30,  0.28); // bright teal near surface
+const int   UW_SHAFT_SAMPLES   = 8;          // underwater god-ray shaft steps
+const int   UW_MOTE_SAMPLES    = 5;          // floating particle samples
+const float UW_DISTORT_AMP     = 0.004;      // screen-space UV warp amplitude
+const float UW_DISTORT_SPEED   = 1.8;        // UV warp animation speed
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// J) EMISSIVE BLOCKS
+// ═══════════════════════════════════════════════════════════════════════════════
+const float EMISSIVE_GLOW_MIX  = 0.90;       // neighbour glow spill strength
+const float EMISSIVE_HALO_DIST = 1.30;       // falloff exponent per block distance
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// K) FOLIAGE / WIND
+// ═══════════════════════════════════════════════════════════════════════════════
+const float FOLIAGE_CANOPY_SPEED = 0.88;     // broad travelling wave frequency
+const float FOLIAGE_RUSTLE_SPEED = 4.2;      // per-block fast rustle
+const float FOLIAGE_SSS_STRENGTH = 0.65;     // backlit leaf translucency radiance
+const vec3  FOLIAGE_SSS_COLOR    = vec3(0.52, 0.96, 0.24); // lush translucent leaf glow
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// L) RAIN LENS DROPS
+// ═══════════════════════════════════════════════════════════════════════════════
+const float RAIN_CELL_SIZE     = 440.0;       // screen-space drop cell size
+const float RAIN_QUIVER_AMP    = 1.4;         // lateral jitter amplitude
+const float RAIN_BLUR_RADIUS   = 0.008;       // refraction blur UV offset
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// M) WET WORLD & SPECULAR
+// ═══════════════════════════════════════════════════════════════════════════════
+const float WET_SPEC_POWER     = 16.0;        // specular highlight sharpness
+const float WET_DARKEN         = 0.92;        // colour darkening when wet
+const float DRY_SPEC_POWER     = 32.0;        // subtle dry microfacet sharpness
+const float DRY_SPEC_STRENGTH  = 0.18;        // dry block specular highlight intensity
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// N) EXIT-WATER TRANSITION
+// ═══════════════════════════════════════════════════════════════════════════════
+const float SPLASH_DURATION    = 1.8;         // total drain time (seconds)
+const float SPLASH_SWELL_SIZE  = 320.0;       // slosh swell cell size
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// O) AURORA BOREALIS & ATMOSPHERIC SCATTERING
+// ═══════════════════════════════════════════════════════════════════════════════
+const float AURORA_STRENGTH    = 0.85;        // northern lights radiance at night
+const float AURORA_SPEED       = 0.22;        // ribbon drift speed
+const float FOG_MIE_G          = 0.74;        // Henyey-Greenstein forward scattering asymmetry
+const float MIST_HEIGHT_MAX    = 74.0;        // max world height for valley ground mist
+const float MIST_DENSITY       = 0.042;       // valley ground mist thickness
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// P) ACES FILMIC FINISH
+// ═══════════════════════════════════════════════════════════════════════════════
+const float FILMIC_EXPOSURE    = 1.25;        // exposure boost
+const float FILMIC_SATURATION  = 1.15;        // saturation lift
+const float FILMIC_GAMMA       = 0.96;        // gentle gamma curve
+const float VIGNETTE_INNER     = 0.38;        // vignette start radius
+const float VIGNETTE_OUTER     = 1.60;        // vignette end radius
+
