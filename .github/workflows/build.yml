@@ -29,7 +29,16 @@ jobs:
         run: chmod +x gradlew
 
       - name: Build
-        run: ./gradlew clean build --no-daemon -x test
+        run: |
+          for attempt in 1 2 3; do
+            if ./gradlew clean build --no-daemon -x test; then
+              exit 0
+            fi
+            echo "::warning::Build attempt $attempt failed; retrying in 60s"
+            sleep 60
+          done
+          echo "Build failed after 3 attempts"
+          exit 1
 
       - name: Collect the mod jar
         run: |

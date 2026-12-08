@@ -4,6 +4,11 @@ pluginManagement {
             name = "Fabric"
             url  = "https://maven.fabricmc.net/"
         }
+        // Mirror first: Maven Central sometimes rate-limits CI runners (HTTP 429).
+        maven {
+            name = "MavenCentralMirror"
+            url  = "https://maven-central.storage-download.googleapis.com/maven2/"
+        }
         mavenCentral()
         gradlePluginPortal()
     }
